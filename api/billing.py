@@ -828,6 +828,45 @@ def item_colour(code, colour):
     return m.get(str(code or "")[-2:].upper(), "") if m else ""
 
 
+# ---------------------------------------------------------------- live stock (same warehouse rules as 10XU Stockroom)
+STOCK_WH = [("blr", "Bangalore"), ("mumer", "Mumbai ER"), ("mum2", "Mumbai - Vasai"), ("del", "Delhi"), ("ggn", "Gurgaon ER"), ("hyd", "Hyderabad ER")]
+_STOCK = {}  # sku -> (fetched_at, {wh: qty}); a short cache so typing across sizes doesn't hammer ERP
+
+
+def stock_wh(b):
+    """Which warehouse an ERP bin counts toward, or None (rejection bins, BIN420, warehouse nodes, others)."""
+    b = b or ""
+    if re.match(r"M2", b):
+        return "mum2"
+    if (re.match(r"A\d", b) or re.match(r"BIN\s*\d", b)) and not re.match(r"BIN\s*420\b", b, re.I):
+        return "blr"
+    for pre, k in (("GGN-ER1", "ggn"), ("MUM-ER1", "mumer"), ("HYD-ER1", "hyd")):
+        if b.startswith(pre):
+            return None if re.search("reject", b, re.I) else k
+    if re.match(r"D\d", b):
+        return "del"
+    return None
+
+
+def a_stock(ctx, qs, body):  # order entry: on-hand stock per warehouse for the SKUs on screen
+    skus = sorted({str(x).strip().upper() for x in (body.get("skus") or []) if str(x).strip()})[:600]
+    t = time.time()
+    need = [k for k in skus if k not in _STOCK or t - _STOCK[k][0] > 90 or body.get("fresh")]
+    for i in range(0, len(need), 150):
+        part = need[i:i + 150]
+        got = {k: {} for k in part}
+        for r in erp_list("Bin", ["item_code", "warehouse", "actual_qty"], [["item_code", "in", part], ["actual_qty", "!=", 0]]):
+            w = stock_wh(r.get("warehouse"))
+            k = str(r.get("item_code") or "").upper()
+            if w and k in got:
+                got[k][w] = got[k].get(w, 0) + (float(r.get("actual_qty") or 0))
+        for k, v in got.items():
+            _STOCK[k] = (t, {w: int(q) if float(q).is_integer() else q for w, q in v.items()})
+    return {"wh": [{"k": k, "name": n} for k, n in STOCK_WH],
+            "stock": {k: _STOCK[k][1] for k in skus if k in _STOCK},
+            "at": datetime.datetime.fromtimestamp(min((_STOCK[k][0] for k in skus if k in _STOCK), default=t), IST).isoformat(timespec="seconds")}
+
+
 def a_items(ctx, qs, body):
     rows = item_rows()
     return {"items": [[r["item_code"], r.get("item_name") or "", r.get("custom_style_id") or "",
@@ -1779,7 +1818,7 @@ def a_digest_catchup(ctx, qs, body):  # safety net: the first person to open the
     return run_digest(ctx, "catch-up (app opened)")
 
 ACTIONS = {
-    "boot": a_boot, "items": a_items, "orders": a_orders,
+    "boot": a_boot, "items": a_items, "orders": a_orders, "stock": a_stock,
     "dealer_save": a_dealer_save, "dealer_check": a_dealer_check, "dealer_tag": a_dealer_tag,
     "team_save": a_team_save, "team_delete": a_team_delete, "settings_save": a_settings_save,
     "order_save": a_order_save, "order_cancel": a_order_cancel, "order_close": a_order_close, "order_awb": a_order_awb,

@@ -306,7 +306,7 @@ async function renderNew() {
   <div class="card" style="margin-top:14px"><div class="head"><h3><span class="stepn">2</span>Products &amp; sizes</h3>
       <div class="hbtns"><button class="btn primary sm" data-act="addprod">+ Add product</button><button class="btn ghost sm" data-act="tpl">&#8595; Excel template</button><label class="btn ghost sm" title="Upload a filled template">&#8593; Upload Excel<input type="file" id="oup" accept=".xlsx,.xls,.csv" hidden></label></div></div>
     <div class="psearch"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input id="ps" placeholder="Search product, style, colour or SKU and press Enter…" autocomplete="off"><div class="presults" id="pres" hidden></div></div>
-    <div id="obad"></div><div id="olines"></div><div id="paddslot"></div></div>
+    <div id="obad"></div><div class="stkbar" id="stkbar"></div><div id="olines"></div><div id="paddslot"></div></div>
   <div class="savebar"><div class="stot" id="otot"></div><div class="spacer"></div>
     ${submitted ? "" : '<button class="btn ghost" data-act="draft">Save draft</button>'}
     <button class="btn primary" data-act="submit">${submitted ? "Save changes" : "Submit to billing &#8594;"}</button></div>`;
@@ -415,10 +415,41 @@ function grpPrice(g) {
   return ORD.gp[g.k] || "";
 }
 function grpTot(g) { let q = 0, v = 0; g.skus.forEach(s => { const l = ORD.lines[s.code]; if (l) { q += l.qty; v += l.qty * (l.price || 0); } }); return [q, v]; }
+/* live stock under each size box (ERP bins, same warehouse rules as 10XU Stockroom) */
+const STK = { by: {}, wh: [], at: "", busy: false, err: "", sel: ls("txy_stkwh") || "" };
+const stkQty = code => { const s = STK.by[code.toUpperCase()]; if (!s) return null; return STK.sel ? (s[STK.sel] || 0) : Object.values(s).reduce((t, q) => t + q, 0); };
+const stkTip = code => { const s = STK.by[code.toUpperCase()]; if (!s) return ""; const p = STK.wh.filter(w => s[w.k]).map(w => w.name + " " + units(s[w.k])); return "In stock: " + (p.join(" · ") || "none in any warehouse"); };
+async function loadStock(fresh) {
+  const codes = ORD.groups.flatMap(gk => groupOf(gk).skus.map(s => s.code)), need = fresh ? codes : codes.filter(c => !STK.by[c.toUpperCase()]);
+  if (!need.length || STK.busy) return;
+  STK.busy = true; STK.err = ""; paintStock();
+  try { const r = await B.api("stock", { skus: need, fresh: !!fresh }); Object.assign(STK.by, r.stock); STK.wh = r.wh; STK.at = r.at; need.forEach(c => { if (!STK.by[c.toUpperCase()]) STK.by[c.toUpperCase()] = {}; }); }
+  catch (e) { STK.err = e.message; }
+  STK.busy = false; paintStock();
+}
+function paintStock() {
+  document.querySelectorAll("#olines .szs").forEach(row => { row.style.setProperty("--smax", Math.max(1, ...[...row.querySelectorAll("input.q")].map(i => stkQty(i.dataset.sku) || 0))); });
+  document.querySelectorAll("#olines .sz").forEach(lb => {
+    const inp = lb.querySelector("input.q"), code = inp.dataset.sku, q = stkQty(code), want = parseInt(inp.value || "0", 10);
+    let el = lb.querySelector(".stk"); if (!el) { el = document.createElement("i"); el.className = "stk"; lb.appendChild(el); }
+    el.textContent = q === null ? (STK.busy ? "…" : "") : units(q);
+    el.className = "stk " + (q === null ? "na" : q === 0 ? "none" : q <= 5 ? "low" : "ok");
+    el.style.setProperty("--s", q || 0);
+    lb.classList.toggle("over", q !== null && want > q);
+    lb.title = code + (q === null ? "" : "\n" + stkTip(code)) + (q !== null && want > q ? "\nOrdered " + want + " but only " + units(q) + " in stock" + (STK.sel ? " in " + (STK.wh.find(w => w.k === STK.sel) || {}).name : "") : "");
+  });
+  const bar = document.getElementById("stkbar"); if (!bar) return;
+  const opts = [{ k: "", name: "All warehouses" }].concat(STK.wh.length ? STK.wh : []);
+  bar.innerHTML = ORD.groups.length ? `<span class="mut">Stock in</span> <select id="stkwh">${opts.map(w => `<option value="${w.k}" ${w.k === STK.sel ? "selected" : ""}>${esc(w.name)}</option>`).join("")}</select>
+    <span class="mut">${STK.err ? `<span class="neg">Couldn't load stock: ${esc(STK.err)}</span>` : STK.busy ? "Checking ERP&#8230;" : STK.at ? "live from ERP &#183; as of " + new Date(STK.at).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" }) : ""}</span>
+    <button class="lnk" id="stkre" ${STK.busy ? "disabled" : ""}>&#8635; Refresh</button><span class="mut" style="margin-left:auto"><span class="stkkey"><i class="ok"></i>in stock <i class="low"></i>5 or fewer <i class="none"></i>none</span> &#183; longer bar = deeper stock in that size &#183; red box = ordering more than in stock (still allowed)</span>` : "";
+  const sel = bar.querySelector("#stkwh"); if (sel) sel.onchange = () => { STK.sel = sel.value; ls("txy_stkwh", sel.value || null); paintStock(); };
+  const re = bar.querySelector("#stkre"); if (re) re.onclick = () => loadStock(true);
+}
 function drawLines() {
   const el = document.getElementById("olines"); if (!el) return;
   placeSearch();
-  if (!ORD.groups.length) { el.innerHTML = `<div class="lempty"><b>No products yet.</b><br>Click <b>+ Add product</b> or search above &#8212; each product opens a size run so you can type quantities straight across &#8212; or fill the Excel template and upload it.</div>`; updTot(); return; }
+  if (!ORD.groups.length) { el.innerHTML = `<div class="lempty"><b>No products yet.</b><br>Click <b>+ Add product</b> or search above &#8212; each product opens a size run so you can type quantities straight across &#8212; or fill the Excel template and upload it.</div>`; updTot(); paintStock(); return; }
   el.innerHTML = `<div class="scroll"><table class="ltbl"><thead><tr><th>Product</th><th>Sizes &amp; quantity</th><th class="num">Price / unit<br><span style="text-transform:none;letter-spacing:0;font-weight:500">incl. GST</span></th><th class="num">Units</th><th class="num">Value</th><th></th></tr></thead><tbody>
    ${ORD.groups.map(gk => { const g = groupOf(gk), p = grpPrice(g), [q, v] = grpTot(g);
      return `<tr data-g="${attr(gk)}"><td class="pcell"><b>${esc(g.name)}</b><div class="mut">${esc([g.col, g.style].filter(Boolean).join(" · "))}</div></td>
@@ -435,7 +466,7 @@ function drawLines() {
         const sku = inp.dataset.sku, n = parseInt(v || "0", 10);
         if (n > 0) { const pv = grpPrice(g); ORD.lines[sku] = { qty: n, price: ORD.lines[sku] ? ORD.lines[sku].price : (pv || ORD.gp[gk] || 0) }; }
         else delete ORD.lines[sku];
-        inp.parentElement.classList.toggle("has", n > 0); updRow(tr, g); saveLocal();
+        inp.parentElement.classList.toggle("has", n > 0); updRow(tr, g); saveLocal(); paintStock();
       };
       inp.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); const all = [...document.querySelectorAll("#olines input.q")], i = all.indexOf(inp); if (all[i + 1]) all[i + 1].focus(); else document.getElementById("ps").focus(); } };
     });
@@ -446,7 +477,7 @@ function drawLines() {
       g.skus.forEach(s => delete ORD.lines[s.code]); ORD.groups = ORD.groups.filter(x => x !== gk); delete ORD.gp[gk]; saveLocal(); drawLines();
     };
   });
-  updTot();
+  updTot(); paintStock(); loadStock();
 }
 /* the product search sits above the table while empty, then moves below it as the "+ Add product" row */
 function placeSearch() {
