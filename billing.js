@@ -307,10 +307,13 @@ async function renderNew() {
       <div class="hbtns"><button class="btn primary sm" data-act="addprod">+ Add product</button><button class="btn ghost sm" data-act="tpl">&#8595; Excel template</button><label class="btn ghost sm" title="Upload a filled template">&#8593; Upload Excel<input type="file" id="oup" accept=".xlsx,.xls,.csv" hidden></label></div></div>
     <div class="psearch"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input id="ps" placeholder="Search product, style, colour or SKU and press Enter…" autocomplete="off"><div class="presults" id="pres" hidden></div></div>
     <div id="obad"></div><div class="stkbar" id="stkbar"></div><div id="olines"></div><div id="paddslot"></div></div>
+  <div class="card" style="margin-top:14px"><div class="head"><h3><span class="stepn">3</span>Remarks <span class="mut" style="font-weight:500;font-size:12.5px">&#183; optional</span></h3></div>
+    <textarea id="orem" class="oremarks" maxlength="1000" rows="3" placeholder="Notes for the billing / backend team, e.g. ship by Friday, dealer wants the blue pairs first, scheme price agreed with&#8230;">${esc(ORD.remarks || "")}</textarea></div>
   <div class="savebar"><div class="stot" id="otot"></div><div class="spacer"></div>
     ${submitted ? "" : '<button class="btn ghost" data-act="draft">Save draft</button>'}
     <button class="btn primary" data-act="submit">${submitted ? "Save changes" : "Submit to billing &#8594;"}</button></div>`;
   drawDealerCombo(); drawDealerSum(); drawBad(); drawLines(); wireSearch();
+  host.querySelector("#orem").oninput = e => { ORD.remarks = e.target.value; saveLocal(); };
   host.querySelector("#oup").onchange = e => { const f = e.target.files[0]; e.target.value = ""; if (f) importFile(f); };
   host.querySelectorAll("[data-act]").forEach(b => b.onclick = () => {
     const a = b.dataset.act;
@@ -661,7 +664,7 @@ function visibleOrders(id, noDealer) {
   { const [f, t] = oRange(st); list = list.filter(o => oday(o) >= f && oday(o) <= t); }
   if (st.team) list = list.filter(o => String(o.team_id || "none") === st.team);
   if (!noDealer && st.dealer) list = list.filter(o => String(o.dealer_id) === st.dealer);
-  if (st.q) { const q = st.q.toLowerCase(); list = list.filter(o => [o.ref, o.dealer, o.po_ref, o.team, o.links.map(l => l.no).join(" "), shipsOf(o).map(x => x.awb + " " + x.courier).join(" ")].join(" ").toLowerCase().includes(q)); }
+  if (st.q) { const q = st.q.toLowerCase(); list = list.filter(o => [o.ref, o.dealer, o.po_ref, o.remarks || "", o.team, o.links.map(l => l.no).join(" "), shipsOf(o).map(x => x.awb + " " + x.courier).join(" ")].join(" ").toLowerCase().includes(q)); }
   return list;
 }
 /* why an order was cancelled: stored on the order (older ones: from the activity log) */
@@ -722,7 +725,7 @@ function orderCols(desk, st, allSel) {
   const c = [];
   if (desk) c.push({ k: "ck", fixed: true, w: 42, tc: "ck", h: `<input type="checkbox" data-all ${allSel.length && allSel.every(o => st.sel.has(o.id)) ? "checked" : ""} ${allSel.length ? "" : "disabled"} title="Select all without a billing sheet">`, td: o => `<input type="checkbox" data-sel="${o.id}" ${st.sel.has(o.id) ? "checked" : ""} ${o.stage === "tobill" ? "" : "disabled"}>` });
   c.push(
-    { k: "ref", h: "Order", w: 124, sv: o => o.id, td: o => `<b>${esc(o.ref)}</b>`, ft: L => `Total <span class="mut" style="font-weight:500">&#183; ${L.length}</span>` },
+    { k: "ref", h: "Order", w: 124, sv: o => o.id, td: o => `<b>${esc(o.ref)}</b>${o.remarks ? `<div class="remk one" title="${esc(o.remarks)}">&#128172; ${esc(o.remarks.length > 28 ? o.remarks.slice(0, 27) + "…" : o.remarks)}</div>` : ""}`, ft: L => `Total <span class="mut" style="font-weight:500">&#183; ${L.length}</span>` },
     { k: "date", h: "Date", w: 92, tc: "tnum", sv: oday, td: o => dShort(o.submitted_at || o.created_at) },
     { k: "dealer", h: "Dealer", w: 230, tc: "wrapc", sv: o => o.dealer.toLowerCase(), td: o => `${esc(o.dealer)}${o.dealer_complete ? "" : ' <span class="pill untagged">details missing</span>'}` },
     { k: "city", h: "City", label: "Dealer city", hide: true, w: 120, sv: o => dCity(o).toLowerCase(), td: o => esc(dCity(o)) },
@@ -919,7 +922,7 @@ async function openOrder(id) {
      ${o.dealer_ov ? `<div class="kv" style="grid-column:1/-1"><span>Dealer details &#8212; edited for this order only</span><b style="font-weight:500">${esc([o.dealer_ov.gstin || "No GSTIN", o.dealer_ov.phone, addrText(o.dealer_ov, "bill")].filter(Boolean).join(" · "))}${o.dealer_ov.ship_same ? "" : " &#183; ship to " + esc(addrText(o.dealer_ov, "ship"))}</b></div>` : ""}
      <div class="kv" style="grid-column:1/-1"><span>Billing date (ERP invoice)</span><b style="font-weight:500">${billsOf(o).map(x => `<div><b class="tnum">${dShort(x.bill_date)}</b> <span class="mut">${esc(x.inv)} &#183; ${esc(x.dn)}</span></div>`).join("") || '<span class="mut">Not invoiced yet</span>'}</b></div>
      <div class="kv" style="grid-column:1/-1"><span>AWB / Courier</span><b style="font-weight:500">${shipHtml(o) || '<span class="mut">None yet</span>'}${isBE() && !ro ? ` <button class="lnk" data-a="awb">${o.awb ? "Edit manual AWB" : "+ Add AWB manually"}</button>` : ""}</b></div>
-     ${o.remarks ? `<div class="kv" style="grid-column:1/-1"><span>Remarks</span><b style="font-weight:500">${esc(o.remarks)}</b></div>` : ""}
+     ${o.remarks ? `<div class="kv" style="grid-column:1/-1"><span>Remarks</span><b style="font-weight:500;white-space:pre-wrap">${esc(o.remarks)}</b></div>` : ""}
      ${o.closed_at ? `<div class="kv" style="grid-column:1/-1"><span>Pending closed</span><b style="font-weight:500">${esc(o.close_reason || "")} &#8212; ${esc(o.closed_by || "")}, ${dLong(o.closed_at)} (${units(t.cq)} units)</b></div>` : ""}
     </div>
     <div class="prog"><div><span>Ordered</span><b class="tnum">${units(t.oq)}</b><i class="tnum">${money(t.ov)}</i></div><div><span>Billed${t.eq ? ` <span class="wtxt">(${units(t.eq)} extra*)</span>` : ""}</span><b class="tnum">${units(t.bq + (t.eq || 0))}</b><i class="tnum">${money(t.bvo + (t.ev || 0))}</i></div><div><span>Pending</span><b class="tnum ${t.pq ? "wtxt" : ""}">${units(t.pq)}</b><i class="tnum">${money(t.pv)}</i></div>${t.cq ? `<div><span>${o.stage === "cancelled" ? "Cancelled" : "Short-closed"}</span><b class="tnum">${units(t.cq)}</b><i class="tnum">${money(t.cv)}</i></div>` : ""}<div style="flex:2;min-width:160px"><span>Fill rate (value) &#183; ${pct.toFixed(0)}%</span><div class="fill big"><span style="width:${pct}%"></span></div></div></div>${t.eq ? `<div class="tblnote" style="margin:4px 0 12px">* Extra = units billed in ERP that were not in the original order (substitutions or add-ons).</div>` : ""}
@@ -1014,7 +1017,7 @@ function openSheet(ids) {
   const m = modal(`<div class="mh"><h3>Create billing sheet</h3><button data-close>&times;</button></div>
    <div class="mbody"><p class="mut" style="margin-top:0">Generates the <b>Saleor bulk order import</b> file for ${os.length === 1 ? "this order" : os.length + " orders"} &#8212; one order block per order. Upload it to ERP as usual, then enter the ERP order ID${os.length === 1 ? "" : "s"} back here.</p>
     <div class="scroll"><table class="ltbl"><thead><tr><th>Order</th><th>Dealer</th><th class="num">Units</th><th class="num">Value</th><th>Dealer details</th></tr></thead><tbody>
-    ${os.map(o => `<tr><td><b>${esc(o.ref)}</b>${o.sheet_count ? `<div class="mut">sheet made ${o.sheet_count}&#215; before</div>` : ""}</td><td>${esc(o.dealer)}</td><td class="num tnum">${units(o.tot.oq)}</td><td class="num tnum">${money(o.tot.ov)}</td><td>${o.dealer_complete ? '<span class="ptxt">&#10003; complete</span>' : `<span class="neg">&#10007; incomplete</span> <button class="lnk" data-fix="${o.dealer_id}">Fix</button>`}</td></tr>`).join("")}
+    ${os.map(o => `<tr><td><b>${esc(o.ref)}</b>${o.sheet_count ? `<div class="mut">sheet made ${o.sheet_count}&#215; before</div>` : ""}${o.remarks ? `<div class="remk" title="${esc(o.remarks)}">&#128172; ${esc(o.remarks)}</div>` : ""}</td><td>${esc(o.dealer)}</td><td class="num tnum">${units(o.tot.oq)}</td><td class="num tnum">${money(o.tot.ov)}</td><td>${o.dealer_complete ? '<span class="ptxt">&#10003; complete</span>' : `<span class="neg">&#10007; incomplete</span> <button class="lnk" data-fix="${o.dealer_id}">Fix</button>`}</td></tr>`).join("")}
     </tbody></table></div>
     <div class="ogrid" style="margin-top:14px"><label class="field"><span>Warehouse</span><select id="sh-wh">${s.warehouses.map(w => `<option value="${attr(w.code)}" ${w.code === s.default_warehouse ? "selected" : ""}>${esc(w.code)}${w.label ? " — " + esc(w.label) : ""}</option>`).join("")}</select></label>
      <label class="field"><span>Transaction type</span><select id="sh-tx">${s.transaction_types.map(x => `<option ${x === s.default_txn ? "selected" : ""}>${esc(x)}</option>`).join("")}</select></label></div>

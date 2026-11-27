@@ -1224,7 +1224,7 @@ def a_order_save(ctx, qs, body):
     if cur:
         db.q("UPDATE orders SET dealer_id = ?, team_id = ?, po_ref = ?, remarks = ?, status = ?, updated_at = ?, "
              "submitted_at = COALESCE(submitted_at, ?), dealer_ov = ?, ship_sel = ? WHERE id = ?",
-             (dealer["id"], team_id, (body.get("po_ref") or "").strip(), (body.get("remarks") or "").strip(), st, t,
+             (dealer["id"], team_id, (body.get("po_ref") or "").strip(), (body.get("remarks") or "").strip()[:1000], st, t,
               t if submit else None, ov_json, sel_json, cur["id"]))
         oid = cur["id"]
         db.q("DELETE FROM order_lines WHERE order_id = ?", (oid,))
@@ -1240,7 +1240,7 @@ def a_order_save(ctx, qs, body):
         s = get_settings(db)
         r = db.one("INSERT INTO orders (dealer_id, team_id, po_ref, remarks, status, created_by, created_at, updated_at, submitted_at, dealer_ov, ship_sel) "
                    "VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
-                   (dealer["id"], team_id, (body.get("po_ref") or "").strip(), (body.get("remarks") or "").strip(),
+                   (dealer["id"], team_id, (body.get("po_ref") or "").strip(), (body.get("remarks") or "").strip()[:1000],
                     st, ctx.name, t, t, t if submit else None, ov_json, sel_json))
         oid = r["id"]
         ref = "%s%d" % (s["ref_prefix"], int(s["ref_start"]) + oid - 1)
