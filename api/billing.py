@@ -65,8 +65,20 @@ DN_RE = re.compile(r"^DN-\d{2}-\d{3,8}$", re.I)  # ERP Delivery Note, for orders
 DEAD = ("Cancelled", "Return")  # ERP documents that don't count as billed
 
 
+INV_RE = re.compile(r"^[A-Z]{2,5}\d/(?:\d{4}|CN\d{2})/\d{3,8}$", re.I)  # ERP Sales Invoice, e.g. GER1/2627/002699 (CN = credit note)
+INV_FIND = re.compile(r"(?<![A-Za-z0-9/])[A-Za-z]{2,5}\d/(?:\d{4}|CN\d{2})/\d{3,8}(?![0-9/])", re.I)
+
+
 def is_dn(no):
     return bool(DN_RE.match(str(no or "")))
+
+
+def is_inv(no):
+    return bool(INV_RE.match(str(no or "")))
+
+
+def kind_of(no):
+    return "Invoice" if is_inv(no) else "Delivery Note" if is_dn(no) else "ERP order"
 
 
 class ApiError(Exception):
@@ -365,8 +377,61 @@ def erp_refresh(db, nos):
     if db.pg:  # one refresh at a time: two overlapping pulls used to leave every ERP line in twice
         db.q("SELECT pg_advisory_xact_lock(8137201)")
     t = now()
+    invs = [n for n in nos if is_inv(n)]
     dns = [n for n in nos if is_dn(n)]
-    nos = [n for n in nos if not is_dn(n)]
+    nos = [n for n in nos if not is_dn(n) and not is_inv(n)]
+    for i in range(0, len(invs), 100):
+        chunk = invs[i:i + 100]
+        rows = erp_list("Sales Invoice",
+                        ["name", "customer", "status", "docstatus", "is_return", "posting_date", "custom_channel", "custom_assigned_delivery_partner",
+                         "`tabSales Invoice Item`.item_code", "`tabSales Invoice Item`.qty", "`tabSales Invoice Item`.rate",
+                         "`tabSales Invoice Item`.amount", "`tabSales Invoice Item`.delivery_note", "`tabSales Invoice Item`.sales_order",
+                         "`tabSales Invoice Item`.name as erp_row"],
+                        [["name", "in", chunk]])
+        db.q(f"DELETE FROM erp_lines WHERE saleor_no IN ({ph(len(chunk))})", chunk)
+        info = {}
+        for r in rows:
+            no = str(r.get("name") or "").strip().upper()
+            st = r.get("status") or ""
+            st = "Cancelled" if r.get("docstatus") == 2 else "Return" if r.get("is_return") else "Draft" if r.get("docstatus") == 0 else st
+            x = info.setdefault(no, {"b2b": "b2b" in str(r.get("custom_channel") or "").lower(), "channel": r.get("custom_channel") or "",
+                                     "erp_status": r.get("status"), "draft": r.get("docstatus") == 0, "dns": [], "sos": [], "fes": [],
+                                     "date": str(r.get("posting_date") or "")[:10], "courier": _courier(r.get("custom_assigned_delivery_partner")),
+                                     "dead": st in DEAD})
+            for k, f in (("dns", "delivery_note"), ("sos", "sales_order")):
+                v = str(r.get(f) or "").strip()
+                if v and v not in x[k]:
+                    x[k].append(v)
+            db.q("INSERT INTO erp_lines (saleor_no, so_name, customer, so_status, so_date, sku, qty, rate, amount, fetched_at, erp_row) "
+                 "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                 (no, r.get("name"), r.get("customer"), st, str(r.get("posting_date") or ""), r.get("item_code"),
+                  abs(float(r.get("qty") or 0)), float(r.get("rate") or 0), abs(float(r.get("amount") or 0)), t, r.get("erp_row")))
+        # the front-end IDs and AWBs behind each invoice: via its Sales Orders and Delivery Notes
+        try:
+            all_dns = sorted({d for x in info.values() for d in x["dns"]})
+            all_sos = sorted({o for x in info.values() for o in x["sos"]})
+            dn_rows, so_fe = {}, {}
+            for j in range(0, len(all_dns), 100):
+                for r in erp_list("Delivery Note", ["name", "custom_fe_order_no", "custom_awb_number", "custom_assigned_delivery_partner"],
+                                  [["name", "in", all_dns[j:j + 100]]]):
+                    dn_rows[r.get("name")] = r
+            for j in range(0, len(all_sos), 100):
+                for r in erp_list("Sales Order", ["name", "custom_saleor_order_no"], [["name", "in", all_sos[j:j + 100]]]):
+                    so_fe[r.get("name")] = str(r.get("custom_saleor_order_no") or "").strip()
+            for no, x in info.items():
+                fes = [so_fe.get(o) for o in x["sos"]] + [str((dn_rows.get(d) or {}).get("custom_fe_order_no") or "").strip() for d in x["dns"]]
+                x["fes"] = sorted({f for f in fes if f})
+                ships = [dict(_ship(dn_rows[d]), inv=no, bill_date=x["date"]) for d in x["dns"] if d in dn_rows]
+                if not ships:
+                    ships = [{"dn": "", "awb": "", "courier": x["courier"], "inv": no, "bill_date": x["date"]}]
+                x["ship"] = [] if x["dead"] else ships
+        except Exception:  # AWBs / front-end IDs are a nice-to-have: never fail the billed figures over them
+            for x in info.values():
+                x.setdefault("ship", [] if x["dead"] else [{"dn": "", "awb": "", "courier": x["courier"], "inv": "", "bill_date": x["date"]}])
+        for no in chunk:
+            db.q("INSERT INTO erp_fetch (saleor_no, found, fetched_at, info) VALUES (?,?,?,?) "
+                 "ON CONFLICT (saleor_no) DO UPDATE SET found = excluded.found, fetched_at = excluded.fetched_at, info = excluded.info",
+                 (no, 1 if no in info else 0, t, json.dumps(info.get(no) or {})))
     for i in range(0, len(dns), 100):
         chunk = dns[i:i + 100]
         rows = erp_list("Delivery Note",
@@ -728,7 +793,7 @@ def build_orders(db):
             "close_reason": o["close_reason"],
             "cancel_reason": o.get("cancel_reason"), "cancelled_by": o.get("cancelled_by"), "cancelled_at": o.get("cancelled_at"),
             "lines": L, "extras": extras[oid], "links": lk, "billed_by_day": by_day[oid],
-            "ship": list({x["dn"]: x for k in lk for x in (k.get("info") or {}).get("ship", [])}.values()),
+            "ship": list({(x.get("dn") or x.get("inv")): x for k in lk for x in (k.get("info") or {}).get("ship", [])}.values()),
             "awb": o.get("awb") or "", "courier": o.get("courier") or "",
             "tot": {"oq": oq, "ov": ov, "bq": bq, "bv": bv, "pq": pq, "pv": pv, "cq": cq, "cv": cv, "bvo": bvo,
                     "eq": sum(x["qty"] for x in extras[oid]), "ev": sum(x["qty"] * (x["rate"] or 0) for x in extras[oid])},
@@ -1367,8 +1432,10 @@ def a_sheet(ctx, qs, body):
 def _parse_nos(raw):
     if isinstance(raw, list):
         raw = " ".join(str(x) for x in raw)
-    toks = [t for t in re.split(r"[\s,;/]+", str(raw or "")) if t]
-    good, bad = [], []
+    raw = str(raw or "")
+    good, bad = [m.upper() for m in INV_FIND.findall(raw)], []
+    raw = INV_FIND.sub(" ", raw)
+    toks = [t for t in re.split(r"[\s,;/]+", raw) if t]
     for t in toks:
         t2 = t.lstrip("#")
         t2 = t2.upper() if is_dn(t2) else t2
@@ -1391,16 +1458,22 @@ def _link_checks(ctx, o, nos):
         s = summarize_no(snap.get(no))
         s["no"] = no
         errors, warns = [], []
-        dn, info = is_dn(no), s.get("info") or {}
+        dn, inv, info = is_dn(no), is_inv(no), s.get("info") or {}
         if not s["found"]:
-            errors.append("Not found among ERP Delivery Notes" if dn else "Not found among ERP B2B sales orders")
+            errors.append("Not found among ERP Sales Invoices" if inv else "Not found among ERP Delivery Notes" if dn else "Not found among ERP B2B sales orders")
         else:
             if s["is_return"]:
-                errors.append("This is a return Delivery Note")
+                errors.append("This is a credit note (return), not a sales invoice" if inv else "This is a return Delivery Note")
             elif s["cancelled"]:
-                errors.append("Delivery Note is cancelled" if dn else "ERP order is cancelled")
+                errors.append("Invoice is cancelled" if inv else "Delivery Note is cancelled" if dn else "ERP order is cancelled")
             if dn and not info.get("b2b"):
                 warns.append("Not marked B2B in ERP")
+            if inv and not info.get("b2b"):
+                warns.append("ERP channel is %s, not B2B Orders" % (info.get("channel") or "blank"))
+            if inv and info.get("draft"):
+                warns.append("Invoice is still a draft in ERP (not submitted)")
+            if inv and info.get("erp_status") == "Credit Note Issued":
+                warns.append("A credit note was issued against this invoice (goods returned?)")
             if dn and info.get("erp_status") == "Return Issued":
                 warns.append("Goods on this Delivery Note were returned (ERP status: Return Issued)")
             if norm_name(s["customer"]) != norm_name(dealer["name"]):
@@ -1417,10 +1490,28 @@ def _link_checks(ctx, o, nos):
                     errors.append("Already counted: front-end ID %s on this order is the same shipment" % info["fe"])
                 else:
                     warns.append("Its front-end ID %s is linked to %s, so the units would count twice" % (info["fe"], x["ref"]))
-        if not dn:
+        if not dn and not inv:
             for x in db.q("SELECT k.saleor_no FROM order_links k JOIN erp_fetch f ON f.saleor_no = k.saleor_no "
                           "WHERE k.order_id = ? AND f.info LIKE ?", (o["id"], '%"fe": "' + no + '"%')):
                 errors.append("Already counted through %s on this order" % x["saleor_no"])
+        # an invoice covers its Delivery Notes and front-end IDs: never count the same goods twice
+        if inv:
+            for ref in info.get("dns", []) + info.get("fes", []):
+                for x in db.q("SELECT k.order_id, o.ref FROM order_links k JOIN orders o ON o.id = k.order_id WHERE k.saleor_no = ?", (ref,)):
+                    if x["order_id"] == o["id"]:
+                        errors.append("Already counted: %s on this order is billed on this invoice" % ref)
+                    else:
+                        warns.append("%s on this invoice is linked to %s, so the units would count twice" % (ref, x["ref"]))
+        else:
+            for x in db.q("SELECT k.order_id, k.saleor_no, o.ref, f.info FROM order_links k JOIN orders o ON o.id = k.order_id "
+                          "JOIN erp_fetch f ON f.saleor_no = k.saleor_no WHERE f.info LIKE ?", ('%"' + no + '"%',)):
+                xi = json.loads(x["info"] or "{}")
+                if not is_inv(x["saleor_no"]) or no not in xi.get("dns", []) + xi.get("fes", []):
+                    continue
+                if x["order_id"] == o["id"]:
+                    errors.append("Already counted through invoice %s on this order" % x["saleor_no"])
+                else:
+                    warns.append("Invoice %s on %s already covers it, so the units would count twice" % (x["saleor_no"], x["ref"]))
         others = db.q("SELECT o.ref, d.name AS dealer FROM order_links k JOIN orders o ON o.id = k.order_id "
                       "LEFT JOIN dealers d ON d.id = o.dealer_id WHERE k.saleor_no = ? AND k.order_id <> ?", (no, o["id"]))
         if others:
@@ -1438,7 +1529,7 @@ def a_link_check(ctx, qs, body):
         raise ApiError(400, "%s isn't open for billing" % o["ref"])
     nos, bad = _parse_nos(body.get("numbers"))
     if not nos and not bad:
-        raise ApiError(400, "Enter at least one order ID or DN number")
+        raise ApiError(400, "Enter at least one order ID, DN or invoice number")
     res = _link_checks(ctx, o, nos)
     ctx.db.commit()
     return {"results": res, "invalid": bad}
@@ -1452,7 +1543,7 @@ def a_link_commit(ctx, qs, body):
         raise ApiError(400, "%s isn't open for billing" % o["ref"])
     nos, bad = _parse_nos(body.get("numbers"))
     if bad:
-        raise ApiError(400, "Not valid order IDs / DN numbers: " + ", ".join(bad))
+        raise ApiError(400, "Not valid order IDs / DN / invoice numbers: " + ", ".join(bad))
     res = _link_checks(ctx, o, nos)
     errs = [r for r in res if r["errors"]]
     if errs:
@@ -1463,7 +1554,7 @@ def a_link_commit(ctx, qs, body):
     for r in res:
         db.q("INSERT INTO order_links (order_id, saleor_no, note, flags, linked_by, linked_at) VALUES (?,?,?,?,?,?)",
              (o["id"], r["no"], (body.get("note") or "").strip(), json.dumps(r["warnings"]), ctx.name, t))
-        ctx.log(o["id"], ("Linked Delivery Note %s" % r["no"] if is_dn(r["no"]) else "Linked ERP order %s (%s)" % (r["no"], r.get("so") or ""))
+        ctx.log(o["id"], ("Linked %s %s" % (kind_of(r["no"]), r["no"]) if is_dn(r["no"]) or is_inv(r["no"]) else "Linked ERP order %s (%s)" % (r["no"], r.get("so") or ""))
                 + (" — exception confirmed" if r["warnings"] else ""))
     return {"ok": True, "linked": [r["no"] for r in res]}
 
@@ -1473,7 +1564,7 @@ def a_unlink(ctx, qs, body):
     o = load_order(ctx.db, body.get("order_id"))
     no = str(body.get("no") or "")
     ctx.db.q("DELETE FROM order_links WHERE order_id = ? AND saleor_no = ?", (o["id"], no))
-    ctx.log(o["id"], ("Unlinked Delivery Note %s" if is_dn(no) else "Unlinked ERP order %s") % no)
+    ctx.log(o["id"], "Unlinked %s %s" % (kind_of(no), no))
     return {"ok": True}
 
 
