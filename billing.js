@@ -307,12 +307,13 @@ async function renderNew() {
   <div class="card" style="margin-top:14px"><div class="head"><h3><span class="stepn">2</span>Products &amp; sizes</h3>
       <div class="hbtns"><button class="btn primary sm" data-act="addprod">+ Add product</button><button class="btn ghost sm" data-act="tpl">&#8595; Excel template</button><label class="btn ghost sm" title="Upload a filled template">&#8593; Upload Excel<input type="file" id="oup" accept=".xlsx,.xls,.csv" hidden></label></div></div>
     <div class="psearch"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input id="ps" placeholder="Search product, style, colour or SKU and press Enter…" autocomplete="off"><div class="presults" id="pres" hidden></div></div>
-    <div id="obad"></div><div class="stkbar" id="stkbar"></div><div id="olines"></div><div id="paddslot"></div></div>
+    <div id="obad"></div><div class="stkbar" id="stkbar"></div><div class="wbox" id="prcerr" hidden style="margin-bottom:8px"><span></span> <button class="lnk" id="prcre">Try again</button></div><div id="olines"></div><div id="paddslot"></div></div>
   <div class="card" style="margin-top:14px"><div class="head"><h3><span class="stepn">3</span>Remarks <span class="mut" style="font-weight:500;font-size:12.5px">&#183; optional</span></h3></div>
     <textarea id="orem" class="oremarks" maxlength="1000" rows="3" placeholder="Notes for the billing / backend team, e.g. ship by Friday, dealer wants the blue pairs first, scheme price agreed with&#8230;">${esc(ORD.remarks || "")}</textarea></div>
   <div class="savebar"><div class="stot" id="otot"></div><div class="spacer"></div>
     ${submitted ? "" : '<button class="btn ghost" data-act="draft">Save draft</button>'}
     <button class="btn primary" data-act="submit">${submitted ? "Save changes" : "Submit to billing &#8594;"}</button></div>`;
+  host.querySelector("#prcre").onclick = () => { PRC.err = ""; host.querySelector("#prcerr").hidden = true; drawLines(); };
   drawDealerCombo(); drawDealerSum(); drawBad(); drawLines(); wireSearch();
   host.querySelector("#orem").oninput = e => { ORD.remarks = e.target.value; saveLocal(); };
   host.querySelector("#oup").onchange = e => { const f = e.target.files[0]; e.target.value = ""; if (f) importFile(f); };
@@ -419,24 +420,34 @@ function grpPrice(g) {
   return ORD.gp[g.k] || "";
 }
 /* price auto-fill: this dealer's last price for the product, else the price used most often in the last 120 days */
-const PRC = { by: {}, busy: {} };
+const PRC = { by: {}, busy: {}, err: "" };
 const prcKey = () => (ORD.dealer_id || 0) + ":" + (ORD.id || 0);
 async function loadPrices() {
   const k = prcKey(); if (PRC.by[k] || PRC.busy[k]) return;
   PRC.busy[k] = true;
-  try { PRC.by[k] = await B.api("prices", { dealer_id: ORD.dealer_id, exclude: ORD.id }); } catch (e) { PRC.by[k] = { dealer: {}, common: {} }; }
+  // a failed load is not cached: the next redraw tries again, and the reason shows above the product list
+  try { PRC.by[k] = await B.api("prices", { dealer_id: ORD.dealer_id, exclude: ORD.id }); PRC.err = ""; } catch (e) { PRC.err = e.message || "network error"; }
   delete PRC.busy[k];
+  if (PRC.err) { const n = document.getElementById("prcerr"); if (n) { n.hidden = false; n.querySelector("span").textContent = "Couldn't load past prices: " + PRC.err; } return; }
   if (k === prcKey() && document.getElementById("olines")) drawLines();
 }
+/* all SKUs of the same style in every colour (prices are usually the same across colours) */
+let STYLE_IX = null;
+const styleSkus = g => {
+  if (!STYLE_IX) { STYLE_IX = {}; Object.values(GROUPS).forEach(x => { const sk = x.k.split("|")[0]; (STYLE_IX[sk] = STYLE_IX[sk] || []).push(...x.skus); }); }
+  return STYLE_IX[g.k.split("|")[0]] || g.skus;
+};
 function autoPrice(g) {
   const P = PRC.by[prcKey()]; if (!P) return null;
-  let best = null;
-  g.skus.forEach(s => { const x = P.dealer[s.code.toUpperCase()]; if (x && (!best || (x.t || x.d) > (best.t || best.d))) best = x; });
-  if (best) return { p: best.p, src: "dealer", ref: best.ref, d: best.d };
-  const votes = {};
-  g.skus.forEach(s => { const x = P.common[s.code.toUpperCase()]; if (x) votes[x.p] = (votes[x.p] || 0) + x.n; });
-  const top = Object.entries(votes).sort((a, b) => b[1] - a[1])[0];
-  return top ? { p: +top[0], src: "common", n: top[1] } : null;
+  const lastOf = skus => { let best = null; skus.forEach(s => { const x = P.dealer[s.code.toUpperCase()]; if (x && (!best || (x.t || x.d) > (best.t || best.d))) best = x; }); return best; };
+  const usual = skus => { const votes = {}; skus.forEach(s => { const x = P.common[s.code.toUpperCase()]; if (x) votes[x.p] = (votes[x.p] || 0) + x.n; });
+    const top = Object.entries(votes).sort((a, b) => b[1] - a[1])[0]; return top ? { p: +top[0], n: top[1] } : null; };
+  const all = styleSkus(g);
+  // 1) this dealer, this product  2) this dealer, same style in another colour  3) usual price, this product  4) usual price, same style
+  let b = lastOf(g.skus); if (b) return { p: b.p, src: "dealer", ref: b.ref, d: b.d };
+  b = lastOf(all); if (b) return { p: b.p, src: "dealer", ref: b.ref, d: b.d, oc: 1 };
+  let u = usual(g.skus); if (u) return { p: u.p, src: "common", n: u.n };
+  u = usual(all); return u ? { p: u.p, src: "common", n: u.n, oc: 1 } : null;
 }
 /* fills only products with no price yet, or ones filled earlier for another dealer; never overwrites a typed price */
 function applyAutoPrices() {
@@ -454,8 +465,8 @@ function applyAutoPrices() {
   saveLocal();
 }
 const pHint = gk => { const a = ORD.gpa[gk]; if (!a) return "";
-  return a.src === "dealer" ? `<div class="phint" title="This dealer's price on ${attr(a.ref)}">last price &#183; ${esc(a.ref)}${a.d ? ", " + dShort(a.d) : ""}</div>`
-    : `<div class="phint" title="No earlier order for this dealer: the price used most often for this product in the last 120 days (${a.n} order line${a.n === 1 ? "" : "s"})">usual recent price</div>`; };
+  return a.src === "dealer" ? `<div class="phint" title="This dealer's price on ${attr(a.ref)}${a.oc ? " (same style, another colour)" : ""}">last price${a.oc ? " (other colour)" : ""} &#183; ${esc(a.ref)}${a.d ? ", " + dShort(a.d) : ""}</div>`
+    : `<div class="phint" title="No earlier order for this dealer: the price used most often for this ${a.oc ? "style (any colour)" : "product"} in the last 120 days (${a.n} order line${a.n === 1 ? "" : "s"})">usual recent price${a.oc ? " (style)" : ""}</div>`; };
 function grpTot(g) { let q = 0, v = 0; g.skus.forEach(s => { const l = ORD.lines[s.code]; if (l) { q += l.qty; v += l.qty * (l.price || 0); } }); return [q, v]; }
 /* live stock under each size box (ERP bins, same warehouse rules as 10XU Stockroom) */
 const STK = { by: {}, wh: [], at: "", busy: false, err: "", sel: ls("txy_stkwh") || "" };
@@ -637,7 +648,7 @@ async function saveOrder(action, confirmed) {
   const btns = document.querySelectorAll(".savebar .btn"); btns.forEach(b => b.disabled = true); saving = true;
   try {
     const r = await B.api("order_save", { id: ORD.id, dealer_id: ORD.dealer_id, dealer_ov: ORD.dealer_ov, ship_sel: ORD.ship_sel, po_ref: ORD.po_ref, remarks: ORD.remarks, lines, action, repeat_of: ORD.id ? null : ORD.repeat_of });
-    const wasEdit = !!ORD.id; clearLocal(); ORD = null; ORDERS = null;
+    const wasEdit = !!ORD.id; clearLocal(); ORD = null; ORDERS = null; PRC.by = {};
     toast(action === "submit" ? `${r.ref} ${wasEdit ? "updated" : "submitted to billing"}` : `${r.ref} saved as draft`, "ok");
     show("b-orders");
   } catch (e) {
@@ -688,7 +699,7 @@ function editOrder(o) {
 }
 
 /* =================================================================== ORDERS (tracker + desk) */
-const OV = { "b-orders": { f: "all", q: "", team: "", dealer: "", sel: new Set(), pm: "MTD" }, "b-desk": { f: "all", q: "", team: "", dealer: "", sel: new Set(), pm: "YTD" },
+const OV = { "b-orders": { f: "all", q: "", team: "", dealer: "", sel: new Set(), pm: "MTD", view: ls("txy_oview") === "inv" ? "inv" : "ord", icn: ls("txy_icn") !== "0", irev: ls("txy_irev") !== "0" }, "b-desk": { f: "all", q: "", team: "", dealer: "", sel: new Set(), pm: "YTD" },
   "b-score": { f: "all", q: "", team: "", dealer: "", sel: new Set(), pm: "MTD" } };
 async function renderOrders(id) {
   const host = document.getElementById(id);
@@ -740,12 +751,13 @@ function orderKpis(base) {
   return `<div class="kpis k5">${tiles.map(k => `<div class="kpi ${k.c || ""}"><div class="lab">${k.l}</div><div class="big tnum">${k.big}</div><div class="sub tnum">${k.sub}</div></div>`).join("")}</div>
    <div class="recon tnum">Placed ${money(P)} = Billed against order ${money(Bv)} + Pending ${money(Pv)} + Cancelled / closed ${money(Cv)} &#183; values at the order price${Ev ? ` &#183; plus ${money(Ev)} billed as extra*` : ""}</div>${Eq ? `<div class="recon">* Extra = units billed in ERP that were not in the original order (substitutions or add-ons).</div>` : ""}`;
 }
-function periodBar(st) {
+function periodBar(st, canView) {
   const [f, t] = oRange(st);
-  return `<div class="periodbar obar"><span class="lbl">Period</span><div class="seg" data-per>${["MTD", "YTD", "custom"].map(m => `<button data-pm="${m}" class="${st.pm === m ? "on" : ""}">${m === "custom" ? "Custom" : m}</button>`).join("")}</div>
-   ${st.pm === "custom" ? `<span class="dates"><input type="date" data-pf value="${f}"> <span>to</span> <input type="date" data-pt value="${t}" max="${todayStr()}"></span>` : ""}<span class="range-note">${shortDate(f)} &#8211; ${shortDate(t)}${st.pm === "YTD" ? " &#183; financial year" : ""} &#183; by order date</span></div>`;
+  return `<div class="periodbar obar">${canView ? `<span class="lbl">View by</span><div class="seg vseg" data-view>${[["ord", "Order date"], ["inv", "Invoice date"]].map(([k, n]) => `<button data-vw="${k}" class="${(st.view || "ord") === k ? "on" : ""}">${n}</button>`).join("")}</div><span class="vsep"></span>` : ""}<span class="lbl">Period</span><div class="seg" data-per>${["MTD", "YTD", "custom"].map(m => `<button data-pm="${m}" class="${st.pm === m ? "on" : ""}">${m === "custom" ? "Custom" : m}</button>`).join("")}</div>
+   ${st.pm === "custom" ? `<span class="dates"><input type="date" data-pf value="${f}"> <span>to</span> <input type="date" data-pt value="${t}" max="${todayStr()}"></span>` : ""}<span class="range-note">${shortDate(f)} &#8211; ${shortDate(t)}${st.pm === "YTD" ? " &#183; financial year" : ""} &#183; by ${st.view === "inv" ? "ERP invoice date" : "order date"}</span></div>`;
 }
 function wirePeriod(host, st, redraw) {
+  host.querySelectorAll("[data-vw]").forEach(b => b.onclick = () => { if (st.view === b.dataset.vw) return; st.view = b.dataset.vw; ls("txy_oview", st.view); st.lim = 0; redraw(); });
   host.querySelectorAll("[data-pm]").forEach(b => b.onclick = () => { if (b.dataset.pm === "custom" && st.pm !== "custom") { const [f, t] = oRange(st); st.pf = f; st.pt = t; } st.pm = b.dataset.pm; st.lim = 0; redraw(); });
   const pf = host.querySelector("[data-pf]"), pt = host.querySelector("[data-pt]");
   if (pf) pf.onchange = () => { st.pf = pf.value; redraw(); };
@@ -798,9 +810,118 @@ function orderCols(desk, st, allSel) {
   if (desk) c.push({ k: "act", fixed: true, w: 128, h: "", tc: "acts", td: o => o.stage === "tobill" ? `<button class="btn sm" data-sheet="${o.id}">Billing sheet</button>` : ACTION.includes(o.stage) ? `<button class="btn sm" data-link="${o.id}">+ ERP ID</button>` : "" });
   return c;
 }
+/* ---------- invoice view: what ERP invoiced in the period (finance's view), whatever the order date ---------- */
+function invRows(id) {
+  const st = OV[id], [f, t] = oRange(st), rows = [];
+  ORDERS.forEach(o => { if (o.stage === "draft") return; (o.invs || []).forEach(v => { if (v.date >= f && v.date <= t) rows.push(Object.assign({ o }, v)); }); });
+  return rows;
+}
+const IKIND = { inv: "Invoice", cn: "Credit note", cx: "Cancelled invoice", rev: "Reversal" };
+const ikOn = (st, r) => r.kind === "cn" ? st.icn : r.kind === "cx" || r.kind === "rev" ? st.irev : true;
+function invTag(r) {
+  if (r.kind === "cn") return `<span class="ikb cn">Credit note</span>${r.ref ? `<div class="mut">against ${esc(r.ref)}</div>` : ""}`;
+  if (r.kind === "rev") return `<span class="ikb rev">Reversal</span><div class="mut">cancels the invoice of ${shortDate(r.inv_date)}</div>`;
+  if (r.kind === "cx") return `<span class="ikb cx">Cancelled later</span><div class="mut">reversed ${shortDate(r.cx_date)}</div>`;
+  return `<span class="ikb inv">Invoice</span>`;
+}
+/* every row here is invoiced, so the order's progress is said in billing terms (never "To bill") */
+function invProg(o) {
+  const t = o.tot;
+  if (o.stage === "cancelled") return [4, "Cancelled", "neg", "after part billing"];
+  if (o.stage === "closed") return [3, t.pq ? "Closed" : "Fully billed", "ptxt", o.close_reason ? "short-closed: " + esc(o.close_reason) : ""];
+  if (t.pq > 0 && t.bq > 0) return [1, "Partly billed", "wtxt", units(t.pq) + " units still to bill"];
+  if (t.pq === 0 && t.oq > 0) return [2, "Fully billed", "ptxt", ""];
+  return [0, "Invoiced", "ptxt", "items differ from the order"];
+}
+function invCols() {
+  const S = (L, k) => L.reduce((t, r) => t + (r[k] || 0), 0);
+  return [
+    { k: "inv", h: "Invoice", w: 168, tc: "tnum", sv: r => r.inv, td: r => `<b>${esc(r.inv)}</b>`, ft: L => { const ni = new Set(L.filter(r => r.kind === "inv" || r.kind === "cx").map(r => r.inv)).size, nc = new Set(L.filter(r => r.kind === "cn").map(r => r.inv)).size; return `Net total <span class="mut" style="font-weight:500">&#183; ${ni} invoice${ni === 1 ? "" : "s"}${nc ? ` &#183; ${nc} credit note${nc === 1 ? "" : "s"}` : ""}</span>`; } },
+    { k: "idate", h: "Date", label: "Invoice / credit-note date", w: 84, tc: "tnum", sv: r => r.date + r.inv, td: r => shortDate(r.date) },
+    { k: "kind", h: "Type", w: 150, tc: "wrapc", sv: r => ["inv", "cx", "rev", "cn"].indexOf(r.kind || "inv"), td: invTag },
+    { k: "ref", h: "Order", w: 124, sv: r => r.o.id, td: r => `${esc(r.o.ref)}<div class="mut">ordered ${dShort(r.o.submitted_at || r.o.created_at)}</div>` },
+    { k: "dealer", h: "Dealer", w: 190, tc: "wrapc", sv: r => r.o.dealer.toLowerCase(), td: r => esc(r.o.dealer) },
+    { k: "city", h: "City", label: "Dealer city", hide: true, w: 120, sv: r => dCity(r.o).toLowerCase(), td: r => esc(dCity(r.o)) },
+    { k: "team", h: "Team member", w: 140, sv: r => r.o.team || "~", td: r => r.o.team ? `<span class="pill tagged"><span class="sw" style="background:${attr(teamCol(r.o.team_id))}"></span>${esc(r.o.team)}</span>` : '<span class="pill untagged">Untagged</span>' },
+    { k: "q", h: "Units", num: true, w: 72, sv: r => r.q, td: r => `<span class="${r.q < 0 ? "neg" : ""}">${units(r.q)}</span>`, ft: L => `<b>${units(S(L, "q"))}</b>` },
+    { k: "v", h: "Invoice value<br><span style=\"text-transform:none;letter-spacing:0;font-weight:500\">incl. GST</span>", label: "Invoice value (incl. GST)", num: true, w: 124, sv: r => r.v, td: r => `<span class="${r.v < 0 ? "neg" : ""}">${money(r.v)}</span>`, ft: L => `<b>${money(S(L, "v"))}</b>` },
+    { k: "n", h: "Net value<br><span style=\"text-transform:none;letter-spacing:0;font-weight:500\">ex-GST</span>", label: "Net value (ex-GST)", num: true, w: 118, sv: r => r.n, td: r => `<span class="${r.n < 0 ? "neg" : ""}">${money(r.n)}</span>`, ft: L => `<b>${money(S(L, "n"))}</b>` },
+    { k: "dn", h: "Delivery note", w: 130, tc: "tnum wrapc", sv: r => r.dns.join(" "), td: r => r.dns.map(esc).join("<br>") || '<span class="mut">&#8212;</span>' },
+    { k: "cust", h: "Customer in ERP", hide: true, w: 200, tc: "wrapc", sv: r => r.customer || "", td: r => esc(r.customer || "") },
+    { k: "status", h: "Order billing", w: 150, tc: "wrapc", sv: r => invProg(r.o)[0], td: r => { const [, t, cls, sub] = invProg(r.o); return `<span class="${cls}">${t}</span>${sub ? `<div class="mut">${sub}</div>` : ""}`; } }];
+}
+function drawInvoices(id) {
+  const host = document.getElementById(id), st = OV[id];
+  let rows = invRows(id);
+  const all0 = rows;
+  rows = rows.filter(r => ikOn(st, r));
+  if (st.team) rows = rows.filter(r => String(r.o.team_id || "none") === st.team);
+  const ords0 = [...new Map(rows.map(r => [r.o.id, r.o])).values()];
+  if (st.dealer) rows = rows.filter(r => String(r.o.dealer_id) === st.dealer);
+  if (st.q) { const q = st.q.toLowerCase(); rows = rows.filter(r => [r.inv, r.ref || "", r.o.ref, r.o.dealer, r.o.team || "", r.dns.join(" "), r.customer || ""].join(" ").toLowerCase().includes(q)); }
+  const cols = invCols(), sorted = gSort("invs", cols, rows.slice().sort((a, b) => (b.date + b.inv).localeCompare(a.date + a.inv))), shown = sorted.slice(0, st.lim || 300);
+  const dp = dealerPick(st, ords0), teams = BOOT.team.filter(t => t.active);
+  const V = rows.reduce((t, r) => t + r.v, 0), NV = rows.reduce((t, r) => t + (r.n || 0), 0);
+  // the KPI split uses every row that passes the filters, toggles aside, so an excluded credit note still shows what it is worth
+  let fx = all0;
+  if (st.team) fx = fx.filter(r => String(r.o.team_id || "none") === st.team);
+  if (st.dealer) fx = fx.filter(r => String(r.o.dealer_id) === st.dealer);
+  if (st.q) { const q = st.q.toLowerCase(); fx = fx.filter(r => [r.inv, r.ref || "", r.o.ref, r.o.dealer, r.o.team || "", r.dns.join(" "), r.customer || ""].join(" ").toLowerCase().includes(q)); }
+  const K = k => fx.filter(r => k.includes(r.kind || "inv")), SV = (L, f) => L.reduce((t, r) => t + (r[f] || 0), 0);
+  const G = K(st.irev ? ["inv", "cx"] : ["inv"]), CN = K(["cn"]), RV = K(["rev"]), Q = SV(G, "q"), nInv = new Set(G.map(r => r.inv)).size;
+  const Gv = SV(G, "v"), CNv = SV(CN, "v"), RVv = SV(RV, "v"), nCx = st.irev ? new Set(K(["cx"]).map(r => r.inv)).size : 0;
+  const nOrd = new Set(rows.map(r => r.o.id)).size, nDl = new Set(rows.map(r => r.o.dealer_id)).size, [f] = oRange(st);
+  const older = rows.filter(r => oday(r.o) < f), olderV = older.reduce((t, r) => t + r.v, 0);
+  const off = (on, L, v) => on ? lakh(v) : `<span class="xcl">${lakh(v)}</span>`;
+  const n = (x, w) => x + " " + w + (x === 1 ? "" : "s");
+  const tiles = [
+    { l: "Net invoiced &#183; incl. GST", big: lakh(V), sub: `${lakh(NV)} net of GST &#183; gross invoices${st.icn && CN.length ? " less credit notes" : ""}${st.irev && RV.length ? (st.icn && CN.length ? " and reversals" : " less reversals") : ""}`, c: "hero" },
+    { l: "Gross invoices", big: lakh(Gv), sub: `${n(nInv, "invoice")} &#183; ${units(Q)} units${nCx ? ` &#183; incl. ${nCx} cancelled later` : ""}` },
+    { l: `<i class="kd cn"></i>Credit notes${st.icn ? "" : " &#183; excluded"}`, big: off(st.icn, CN, CNv), sub: CN.length ? `${n(new Set(CN.map(r => r.inv)).size, "credit note")} &#183; ${units(-SV(CN, "q"))} units returned` : "none in this period", c: "kcn" },
+    { l: `<i class="kd rev"></i>Reversals${st.irev ? "" : " &#183; excluded"}`, big: off(st.irev, RV, RVv), sub: RV.length ? `${n(new Set(RV.map(r => r.inv)).size, "invoice")} cancelled in this period` : "no invoices cancelled in this period", c: "krev" },
+    { l: "Orders invoiced", big: nOrd, sub: `${n(nDl, "dealer")}${olderV ? ` &#183; ${lakh(olderV)} from orders placed before ${shortDate(f)}` : ""}` }];
+  const title = isBE() ? "All orders" : isMgr() ? "Team orders" : "My orders";
+  host.innerHTML = `
+   <div class="ohead"><div><h2>${title} &#183; <span style="font-weight:600">by invoice</span></h2><div class="mut">What ERP invoiced in the period against these orders, whatever date the order was placed &#8212; the way finance counts it.</div></div>
+    <div class="hbtns">${!isMgr() ? '<button class="btn primary sm" data-new>+ New order</button>' : ""}</div></div>
+   ${periodBar(st, true)}
+   <div class="kpis k5">${tiles.map(k => `<div class="kpi ${k.c || ""}"><div class="lab">${k.l}</div><div class="big tnum">${k.big}</div><div class="sub tnum">${k.sub}</div></div>`).join("")}</div>
+   <div class="card"><div class="toolbar">
+     ${seeAll() ? `<select data-team><option value="">All team members</option>${teams.map(t => `<option value="${t.id}" ${st.team === String(t.id) ? "selected" : ""}>${esc(t.name)}</option>`).join("")}<option value="none" ${st.team === "none" ? "selected" : ""}>&#8212; Untagged</option></select>` : ""}
+     ${dp.html}
+     <input type="search" class="tsearch" data-q placeholder="Search invoice, credit note, order, dealer, DN…" value="${attr(st.q)}">
+     <span class="itg"><span class="lbl">Include</span><button class="tchip cn ${st.icn ? "on" : ""}" data-ik="icn" title="Credit notes (returns) against these invoices, on the credit-note date">${st.icn ? "&#10003; " : ""}Credit notes</button><button class="tchip rev ${st.irev ? "on" : ""}" data-ik="irev" title="Invoices cancelled in ERP: counted on the invoice date and reversed on the day they were cancelled">${st.irev ? "&#10003; " : ""}Reversals</button></span>
+     <div class="spacer"></div>${gPicker("invs", cols)}<button class="xbtn" data-x="csv">Export CSV</button><button class="xbtn" data-x="xls">Export XLS</button><button class="xbtn" data-x="lines" title="One row per SKU on each invoice">Export SKU lines</button></div>
+   <div class="scroll">${gTable("invs", cols, shown, { cls: "otbl", tr: r => `class="orow k-${r.kind || "inv"}" data-o="${r.o.id}"`, foot: sorted,
+      empty: "No ERP invoices in this period against these orders &#8212; try YTD or a custom range.",
+      more: c => sorted.length > shown.length ? `<tr><td colspan="${c}" style="text-align:center;padding:12px"><button class="btn ghost sm" data-more>Show ${Math.min(300, sorted.length - shown.length)} more of ${sorted.length - shown.length}</button></td></tr>` : "" })}</div>
+   <div class="tblnote">Invoice value = the ERP Sales Invoice amount incl. GST (matches the invoice total); net value = the same lines before GST &#8212; <span class="ikb cn">Credit notes</span> are ERP returns against these invoices, counted negative on the credit-note date. <span class="ikb rev">Reversals</span>: an invoice cancelled in ERP stays on its own date (marked &#8220;cancelled later&#8221;) and is taken off again on the day it was cancelled, so a period that holds both nets to zero. Switch either off under Include to see gross invoicing. An invoice covering more than one order shows once per order. Orders are counted through their linked front-end order IDs, Delivery Notes or invoice numbers; invoices refresh with ERP.</div></div>`;
+  const redraw = () => drawOrders(id);
+  wirePeriod(host, st, redraw);
+  wireDealerPick(host, st, dp.list, redraw);
+  gWire(host, "invs", cols, redraw);
+  const tsel = host.querySelector("[data-team]"); if (tsel) tsel.onchange = () => { st.team = tsel.value; st.lim = 0; redraw(); };
+  const q = host.querySelector("[data-q]"); q.oninput = () => { st.q = q.value; clearTimeout(qT); qT = setTimeout(() => { const p = q.selectionStart; redraw(); const nq = document.querySelector(`#${id} [data-q]`); nq.focus(); nq.setSelectionRange(p, p); }, 180); };
+  const nb = host.querySelector("[data-new]"); if (nb) nb.onclick = () => { if (ORD && ORD.id) ORD = null; show("b-new"); };
+  host.querySelectorAll("[data-x]").forEach(b => b.onclick = () => exportInvoices(sorted, b.dataset.x));
+  host.querySelectorAll("[data-ik]").forEach(b => b.onclick = () => { const k = b.dataset.ik; st[k] = !st[k]; ls(k === "icn" ? "txy_icn" : "txy_irev", st[k] ? "1" : "0"); st.lim = 0; redraw(); });
+  host.querySelectorAll("tr.orow").forEach(tr => tr.onclick = e => { if (e.target.closest("input,button")) return; openOrder(+tr.dataset.o); });
+  const more = host.querySelector("[data-more]"); if (more) more.onclick = () => { st.lim = (st.lim || 300) + 300; redraw(); };
+}
+function exportInvoices(rows, kind) {
+  if (kind === "lines") {
+    const head = ["Invoice / credit note", "Type", "Date", "Order", "Order date", "Dealer", "Team member", "SKU", "Product", "Colour", "Size", "Units", "Invoice value (incl. GST)", "Net value (ex-GST)"], out = [];
+    rows.forEach(r => r.lines.forEach(([sku, q, v, nv]) => { const it = item(sku); out.push([r.inv, IKIND[r.kind || "inv"], r.date, r.o.ref, oday(r.o), r.o.dealer, r.o.team || "", sku, it.name, it.col, it.size, q, v, nv || 0]); }));
+    downloadXLS("Invoices SKU lines", head, out); return;
+  }
+  const head = ["Invoice / credit note", "Type", "Against / cancelled on", "Date", "Order", "Order date", "Dealer", "Team member", "Units", "Invoice value (incl. GST)", "Net value (ex-GST)", "Delivery notes", "Customer in ERP", "Order billing"];
+  const out = rows.map(r => [r.inv, IKIND[r.kind || "inv"], r.kind === "cn" ? r.ref || "" : r.kind === "cx" || r.kind === "rev" ? r.cx_date : "", r.date, r.o.ref, oday(r.o), r.o.dealer, r.o.team || "", r.q, Math.round(r.v), Math.round(r.n || 0), r.dns.join(" "), r.customer || "", invProg(r.o)[1]]);
+  if (kind === "xls") downloadXLS("Invoices", head, out); else downloadCSV("Invoices", head, out);
+}
 let qT = 0;
 function drawOrders(id) {
   const host = document.getElementById(id), st = OV[id], desk = id === "b-desk";
+  if (!desk && st.view === "inv") return drawInvoices(id);
   const base0 = visibleOrders(id, true), base = st.dealer ? base0.filter(o => String(o.dealer_id) === st.dealer) : base0;
   const filters = orderFilters(desk), fdef = filters.find(f => f[0] === st.f) || filters[0];
   const teams = BOOT.team.filter(t => t.active);
@@ -813,7 +934,7 @@ function drawOrders(id) {
   host.innerHTML = `
    <div class="ohead"><div><h2>${title}</h2><div class="mut">${desk ? "Select orders &#8594; create the billing sheet &#8594; upload it to ERP &#8594; enter the ERP order ID here. Tick orders marked <b>To bill</b> to create their sheet." : isMgr() ? "Every order the team has placed &#8212; ordered vs billed vs pending, live from ERP. View only." : "Ordered vs billed vs pending for every order, live from ERP."}</div></div>
     <div class="hbtns">${!desk && !isMgr() ? '<button class="btn primary sm" data-new>+ New order</button>' : ""}</div></div>
-   ${periodBar(st)}
+   ${periodBar(st, !desk)}
    ${orderKpis(base)}
    <div class="card"><div class="toolbar">
      <div class="seg fseg">${filters.map(f => { const n = base.filter(f[2]).length; return `<button data-f="${f[0]}" class="${f[0] === fdef[0] ? "on" : ""}">${f[1]}<span class="fc">${n}</span></button>`; }).join("")}</div>

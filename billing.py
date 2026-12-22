@@ -222,7 +222,7 @@ def ph(n):
 _SCHEMA_OK = False
 
 
-SCHEMA_V = "2026-10-27"  # bump when ensure_schema gains a table / column
+SCHEMA_V = "2026-12-22c"  # bump when ensure_schema gains a table / column
 
 
 def ensure_schema(db):
@@ -264,6 +264,10 @@ def ensure_schema(db):
         "CREATE INDEX IF NOT EXISTS ix_links_no ON order_links(saleor_no)",
         "CREATE INDEX IF NOT EXISTS ix_erp_no ON erp_lines(saleor_no)",
         "CREATE INDEX IF NOT EXISTS ix_events_order ON events(order_id)",
+        # the ERP Sales Invoice lines behind each link, for the invoice-date view (finance counts what was invoiced in a period)
+        f"""CREATE TABLE IF NOT EXISTS erp_invoices (id {ID}, saleor_no TEXT NOT NULL, inv TEXT, inv_date TEXT, customer TEXT,
+            sku TEXT, qty {NUM}, amount {NUM}, net {NUM}, dn TEXT, erp_row TEXT, fetched_at TEXT)""",
+        "CREATE INDEX IF NOT EXISTS ix_erpinv_no ON erp_invoices(saleor_no)",
     ]
     for s in stmts:
         db.q(s)
@@ -274,7 +278,8 @@ def ensure_schema(db):
                             ("dealers", "ship_addrs", "TEXT"), ("team_members", "avatar", "TEXT"),
                             ("orders", "cancel_reason", "TEXT"), ("orders", "cancelled_by", "TEXT"), ("orders", "cancelled_at", "TEXT"),
                             ("erp_lines", "erp_row", "TEXT"), ("erp_fetch", "info", "TEXT"),
-                            ("orders", "awb", "TEXT"), ("orders", "courier", "TEXT")):
+                            ("orders", "awb", "TEXT"), ("orders", "courier", "TEXT"), ("erp_invoices", "net", NUM),
+                            ("erp_invoices", "kind", "TEXT"), ("erp_invoices", "ref", "TEXT"), ("erp_invoices", "rev_date", "TEXT")):
         if db.pg:
             db.q("ALTER TABLE %s ADD COLUMN IF NOT EXISTS %s %s" % (table, col, typ))
         elif col not in {r["name"] for r in db.q("PRAGMA table_info(%s)" % table)}:
@@ -371,9 +376,80 @@ def _add_invoices(ships):
                     x["inv"], x["bill_date"] = r.get("name") or "", d
 
 
+def refresh_invoice_lines(db, keys, t):
+    """Sales Invoice lines behind each link key: through its Sales Orders (front-end IDs), its Delivery Notes, or the invoice itself."""
+    keys = sorted(set(keys))
+    for i in range(0, len(keys), 100):
+        chunk = keys[i:i + 100]
+        by_so, by_dn, by_inv = {}, {}, {}
+        for r in db.q(f"SELECT DISTINCT saleor_no, so_name FROM erp_lines WHERE saleor_no IN ({ph(len(chunk))})", chunk):
+            if r["so_name"] and not is_dn(r["saleor_no"]) and not is_inv(r["saleor_no"]):
+                by_so.setdefault(r["so_name"], set()).add(r["saleor_no"])
+        for r in db.q(f"SELECT saleor_no, info FROM erp_fetch WHERE saleor_no IN ({ph(len(chunk))})", chunk):
+            info = json.loads(r["info"] or "{}") if r.get("info") else {}
+            for x in info.get("ship", []):
+                if x.get("dn"):
+                    by_dn.setdefault(x["dn"], set()).add(r["saleor_no"])
+        for k in chunk:
+            if is_dn(k):
+                by_dn.setdefault(k, set()).add(k)
+            elif is_inv(k):
+                by_inv.setdefault(k, set()).add(k)
+        # submitted invoices (kind inv), cancelled ones (cx: counted on their date, reversed on the day they were cancelled)
+        # and credit notes (cn), found through the invoice they return against or the same Sales Order / Delivery Note
+        fields = ["name", "posting_date", "customer", "docstatus", "is_return", "return_against", "modified",
+                  "`tabSales Invoice Item`.item_code", "`tabSales Invoice Item`.qty",
+                  "`tabSales Invoice Item`.amount", "`tabSales Invoice Item`.net_amount", "`tabSales Invoice Item`.delivery_note",
+                  "`tabSales Invoice Item`.sales_order", "`tabSales Invoice Item`.name as erp_row"]
+        rows = {}
+        for ref, filt in ((by_so, "sales_order"), (by_dn, "delivery_note")):
+            names = sorted(ref)
+            for j in range(0, len(names), 60):  # long IN-lists overflow the request URL
+                for r in erp_list("Sales Invoice", fields, [["docstatus", "in", [1, 2]], ["Sales Invoice Item", filt, "in", names[j:j + 60]]]):
+                    if r.get("is_return") and r.get("docstatus") != 1:
+                        continue  # a cancelled credit note never counted
+                    rows[r.get("erp_row")] = r
+        if by_inv:
+            for r in erp_list("Sales Invoice", fields, [["docstatus", "in", [1, 2]], ["is_return", "=", 0], ["name", "in", sorted(by_inv)]]):
+                rows[r.get("erp_row")] = r
+
+        def keys_of(r):
+            return by_inv.get(str(r.get("name") or "").upper(), set()) | by_dn.get(r.get("delivery_note"), set()) | by_so.get(r.get("sales_order"), set())
+        inv_keys = {}
+        for r in rows.values():
+            if not r.get("is_return"):
+                inv_keys.setdefault(r.get("name"), set()).update(keys_of(r))
+        against = sorted(inv_keys)
+        for j in range(0, len(against), 60):
+            for r in erp_list("Sales Invoice", fields, [["docstatus", "=", 1], ["is_return", "=", 1], ["return_against", "in", against[j:j + 60]]]):
+                rows[r.get("erp_row")] = r
+        # the day each cancelled invoice was cancelled, from ERP's version log (modified can move later)
+        cx_day = {}
+        cxn = sorted({r.get("name") for r in rows.values() if r.get("docstatus") == 2 and not r.get("is_return")})
+        for j in range(0, len(cxn), 60):
+            try:
+                for v in erp_list("Version", ["docname", "creation"], [["ref_doctype", "=", "Sales Invoice"], ["docname", "in", cxn[j:j + 60]],
+                                                                       ["data", "like", '%["docstatus",1,2]%']]):
+                    cx_day[v.get("docname")] = str(v.get("creation") or "")[:10]
+            except Exception:
+                pass
+        db.q(f"DELETE FROM erp_invoices WHERE saleor_no IN ({ph(len(chunk))})", chunk)
+        for r in rows.values():
+            kind = "cn" if r.get("is_return") else "cx" if r.get("docstatus") == 2 else "inv"
+            ks = keys_of(r) | (inv_keys.get(r.get("return_against"), set()) if kind == "cn" else set())
+            for k in ks & set(chunk):
+                db.q("INSERT INTO erp_invoices (saleor_no, inv, inv_date, customer, sku, qty, amount, net, dn, erp_row, fetched_at, kind, ref, rev_date) "
+                     "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                     (k, r.get("name"), str(r.get("posting_date") or "")[:10], r.get("customer"), r.get("item_code"),
+                      float(r.get("qty") or 0), float(r.get("amount") or 0), float(r.get("net_amount") or 0),
+                      r.get("delivery_note") or "", r.get("erp_row"), t, kind, r.get("return_against") or "",
+                      (cx_day.get(r.get("name")) or str(r.get("modified") or "")[:10]) if kind == "cx" else ""))
+
+
 def erp_refresh(db, nos):
     """Pull the B2B Sales Orders for these front-end order numbers (and Delivery Notes for DN numbers) and snapshot their lines."""
     nos = sorted(set(nos))
+    all_nos = list(nos)
     if db.pg:  # one refresh at a time: two overlapping pulls used to leave every ERP line in twice
         db.q("SELECT pg_advisory_xact_lock(8137201)")
     t = now()
@@ -501,6 +577,15 @@ def erp_refresh(db, nos):
                 db.q("INSERT INTO erp_fetch (saleor_no, found, fetched_at, info) VALUES (?,?,?,?) "
                      "ON CONFLICT (saleor_no) DO UPDATE SET found = excluded.found, fetched_at = excluded.fetched_at, info = excluded.info",
                      (no, 1 if no in found else 0, t, json.dumps({"ship": ship.get(no, [])})))
+    try:  # invoice lines feed the invoice-date view only: never fail the billed figures over them
+        if db.pg:
+            db.q("SAVEPOINT inv_lines")
+        refresh_invoice_lines(db, all_nos, t)
+        if db.pg:
+            db.q("RELEASE SAVEPOINT inv_lines")
+    except Exception:
+        if db.pg:
+            db.q("ROLLBACK TO SAVEPOINT inv_lines")
 
 
 def erp_snapshot(db, nos):
@@ -723,6 +808,38 @@ def build_orders(db):
                     extras[oids[0]].append({"sku": sku, "qty": q, "rate": rate, "no": no, "so": so["so"]})
                     add_day(oids[0], so["date"], q, q * rate)
 
+    # invoice lines per order for the invoice-date view; a line reachable through two links / orders counts once,
+    # on the order that has that SKU (else the oldest order on the link)
+    invs = {o["id"]: {} for o in orders}
+    if no_orders:
+        nl = list(no_orders)
+        ilines = []
+        for i in range(0, len(nl), 500):
+            ilines += db.q(f"SELECT * FROM erp_invoices WHERE saleor_no IN ({ph(len(nl[i:i + 500]))}) ORDER BY id", nl[i:i + 500])
+        osku = {oid: {l["sku"] for l in ls} for oid, ls in olines.items()}
+        seen = set()
+        for r in ilines:
+            key = (r["inv"], r["erp_row"])
+            if key in seen:
+                continue
+            seen.add(key)
+            oids = sorted(set(no_orders.get(r["saleor_no"], [])), key=lambda i: by_o[i]["created_at"] or "")
+            if not oids:
+                continue
+            oid = next((x for x in oids if r["sku"] in osku.get(x, ())), oids[0])
+            kind = r.get("kind") or "inv"
+            # a cancelled invoice shows twice: as invoiced on its date, and as a reversal (negative) on the day it was cancelled
+            for k, d, sg in ((kind, r["inv_date"], 1),) + ((("rev", r.get("rev_date") or r["inv_date"], -1),) if kind == "cx" else ()):
+                v = invs[oid].setdefault((k, r["inv"]), {"inv": r["inv"], "kind": k, "date": d, "ref": r.get("ref") or "",
+                                                         "cx_date": r.get("rev_date") or "", "inv_date": r["inv_date"], "customer": r["customer"],
+                                                         "q": 0, "v": 0, "n": 0, "dns": [], "lines": []})
+                v["q"] += sg * (r["qty"] or 0)
+                v["v"] += sg * (r["amount"] or 0)
+                v["n"] += sg * (r.get("net") or 0)
+                if r["dn"] and r["dn"] not in v["dns"]:
+                    v["dns"].append(r["dn"])
+                v["lines"].append([r["sku"], sg * (r["qty"] or 0), round(sg * (r["amount"] or 0), 2), round(sg * (r.get("net") or 0), 2)])
+
     out = []
     for o in orders:
         oid = o["id"]
@@ -793,6 +910,7 @@ def build_orders(db):
             "close_reason": o["close_reason"],
             "cancel_reason": o.get("cancel_reason"), "cancelled_by": o.get("cancelled_by"), "cancelled_at": o.get("cancelled_at"),
             "lines": L, "extras": extras[oid], "links": lk, "billed_by_day": by_day[oid],
+            "invs": sorted(invs[oid].values(), key=lambda x: (x["date"] or "", x["inv"] or "")),
             "ship": list({(x.get("dn") or x.get("inv")): x for k in lk for x in (k.get("info") or {}).get("ship", [])}.values()),
             "awb": o.get("awb") or "", "courier": o.get("courier") or "",
             "tot": {"oq": oq, "ov": ov, "bq": bq, "bv": bv, "pq": pq, "pv": pv, "cq": cq, "cv": cv, "bvo": bvo,
@@ -941,14 +1059,14 @@ def a_prices(ctx, qs, body):  # order entry: fill the price from this dealer's l
         d = db.one("SELECT * FROM dealers WHERE id = ?", (did,))
         if d and can_see_dealer(ctx, d):
             for r in db.q("SELECT l.sku, l.price, o.ref, o.id AS oid, COALESCE(o.submitted_at, o.created_at) AS d FROM order_lines l JOIN orders o ON o.id = l.order_id "
-                          "WHERE o.dealer_id = ? AND o.status = 'submitted' AND o.id <> ? AND l.price > 0 ORDER BY d DESC, o.id DESC", (d["id"], ex)):
+                          "WHERE o.dealer_id = ? AND o.status IN ('submitted', 'cancelled') AND o.id <> ? AND l.price > 0 ORDER BY d DESC, o.id DESC", (d["id"], ex)):
                 k = str(r["sku"]).upper()
                 if k not in dealer:
                     dealer[k] = {"p": r["price"], "ref": r["ref"], "d": str(r["d"] or "")[:10], "t": "%s#%09d" % (r["d"] or "", r["oid"])}
     since = (datetime.datetime.now(IST) - datetime.timedelta(days=120)).strftime("%Y-%m-%d")
     cnt = {}
     for r in db.q("SELECT l.sku, l.price, COALESCE(o.submitted_at, o.created_at) AS d FROM order_lines l JOIN orders o ON o.id = l.order_id "
-                  "WHERE o.status = 'submitted' AND o.id <> ? AND l.price > 0 AND COALESCE(o.submitted_at, o.created_at) >= ?", (ex, since)):
+                  "WHERE o.status IN ('submitted', 'cancelled') AND o.id <> ? AND l.price > 0 AND COALESCE(o.submitted_at, o.created_at) >= ?", (ex, since)):
         c = cnt.setdefault(str(r["sku"]).upper(), {}).setdefault(float(r["price"]), [0, ""])
         c[0] += 1
         c[1] = max(c[1], str(r["d"] or ""))
