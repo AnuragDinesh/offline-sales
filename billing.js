@@ -268,7 +268,7 @@ B.getOrders = ensureOrders;
 B.STG = STG; B.ACTION = ACTION; B.stagePill = stagePill; B.orders = () => ORDERS;
 
 /* =================================================================== NEW ORDER */
-const blankOrd = () => ({ id: null, ref: null, status: null, dealer_id: null, dealer_ov: null, ship_sel: null, po_ref: "", remarks: "", groups: [], lines: {}, gp: {}, bad: [] });
+const blankOrd = () => ({ id: null, ref: null, status: null, dealer_id: null, dealer_ov: null, ship_sel: null, po_ref: "", remarks: "", groups: [], lines: {}, gp: {}, gpa: {}, bad: [], repeat_of: null });
 const dealerComplete = d => !!(d && d.phone && d.bill_street && d.bill_city && d.bill_pin && d.bill_state && (d.ship_same || (d.ship_street && d.ship_city && d.ship_pin && d.ship_state)));
 /* the dealer as used on this order: master details + any edits made for this order only */
 function ordDealer() {
@@ -300,6 +300,7 @@ async function renderNew() {
   host.innerHTML = `
   <div class="ohead"><div><h2>${editing ? "Edit order " + esc(ORD.ref) : "New order"}</h2><div class="mut">Pick the dealer, add products with sizes &amp; quantities, then submit to billing.</div></div>
     <div class="hbtns">${editing ? '<button class="btn ghost" data-act="discard">Discard changes</button>' : (ordHasContent() ? '<button class="btn ghost" data-act="clear">Start over</button>' : "")}</div></div>
+  ${!editing && ORD.repeat_of ? `<div class="lockbox" style="margin-bottom:14px"><span class="lk">&#8635;</span><div><b>Copied from ${esc(ORD.repeat_of)}.</b> <span class="mut">Same dealer, products, sizes, quantities and prices &#8212; change anything you need, check the stock bars, then submit. Nothing is placed until you submit.</span></div></div>` : ""}
   ${editing && ORD.sheet_at ? `<div class="lockbox" style="margin-bottom:14px"><span class="lk">&#9888;</span><div><b>The billing sheet for this order was already created${ORD.billed ? ` and ${units(ORD.billed)} units are billed in ERP` : ""}.</b><br><span class="mut">Your changes update ordered and pending quantities here. If ERP needs them too, re-download the billing sheet after saving. Billed quantities still come from ERP.</span></div></div>` : ""}
   <div class="card"><div class="head"><h3><span class="stepn">1</span>Dealer</h3><button class="btn ghost sm" data-act="newdealer">+ New dealer</button></div>
       <div id="dcombo"></div><div id="dsum"></div></div>
@@ -318,7 +319,7 @@ async function renderNew() {
   host.querySelectorAll("[data-act]").forEach(b => b.onclick = () => {
     const a = b.dataset.act;
     if (a === "addprod") { const ps = document.getElementById("ps"); ps.scrollIntoView({ block: "center", behavior: "smooth" }); ps.focus(); return; }
-    if (a === "newdealer") dealerForm(null, d => { ORD.dealer_id = d.id; saveLocal(); drawDealerCombo(); drawDealerSum(); });
+    if (a === "newdealer") dealerForm(null, d => { ORD.dealer_id = d.id; saveLocal(); drawDealerCombo(); drawDealerSum(); drawLines(); });
     else if (a === "tpl") downloadTemplate();
     else if (a === "clear") { if (confirm("Clear this order and start over?")) { ORD = blankOrd(); clearLocal(); renderNew(); } }
     else if (a === "discard") { ORD = null; show("b-orders"); }
@@ -339,12 +340,12 @@ function drawDealerCombo() {
     const f = list.filter(d => (d.name + " " + (d.bill_city || "") + " " + (d.gstin || "") + " " + (d.phone || "")).toLowerCase().includes(q));
     opts.innerHTML = f.map(d => `<div class="dopt ${d.id === ORD.dealer_id ? "on" : ""}" data-d="${d.id}"><b>${esc(d.name)}</b><span>${esc([d.bill_city, d.bill_state].filter(Boolean).join(", ") || "no address yet")}${d.complete ? "" : ' &#183; <i class="wtxt">details incomplete</i>'}</span></div>`).join("")
       || `<div class="tblnote" style="padding:10px">${list.length ? "No match." : "No dealers yet — add your first one."}</div>`;
-    opts.querySelectorAll(".dopt").forEach(o => o.onclick = () => { if (ORD.dealer_id !== +o.dataset.d) { ORD.dealer_ov = null; ORD.ship_sel = null; } ORD.dealer_id = +o.dataset.d; saveLocal(); menu.hidden = true; drawDealerCombo(); drawDealerSum(); });
+    opts.querySelectorAll(".dopt").forEach(o => o.onclick = () => { if (ORD.dealer_id !== +o.dataset.d) { ORD.dealer_ov = null; ORD.ship_sel = null; } ORD.dealer_id = +o.dataset.d; saveLocal(); menu.hidden = true; drawDealerCombo(); drawDealerSum(); drawLines(); });
   }
   host.querySelector("#dbtn").onclick = e => { e.stopPropagation(); menu.hidden = !menu.hidden; if (!menu.hidden) { paint(""); srch.focus(); } };
   menu.onclick = e => e.stopPropagation();
   srch.oninput = () => paint(srch.value);
-  host.querySelector("#dnew").onclick = () => { menu.hidden = true; dealerForm(null, d => { ORD.dealer_id = d.id; saveLocal(); drawDealerCombo(); drawDealerSum(); }); };
+  host.querySelector("#dnew").onclick = () => { menu.hidden = true; dealerForm(null, d => { ORD.dealer_id = d.id; saveLocal(); drawDealerCombo(); drawDealerSum(); drawLines(); }); };
 }
 function addrText(d, p) { return [d[p + "_street"], d[p + "_city"], [d[p + "_state"], d[p + "_pin"]].filter(Boolean).join(" ")].filter(Boolean).join(", "); }
 function drawDealerSum() {
@@ -417,6 +418,44 @@ function grpPrice(g) {
   if (ps.length > 1) return null;
   return ORD.gp[g.k] || "";
 }
+/* price auto-fill: this dealer's last price for the product, else the price used most often in the last 120 days */
+const PRC = { by: {}, busy: {} };
+const prcKey = () => (ORD.dealer_id || 0) + ":" + (ORD.id || 0);
+async function loadPrices() {
+  const k = prcKey(); if (PRC.by[k] || PRC.busy[k]) return;
+  PRC.busy[k] = true;
+  try { PRC.by[k] = await B.api("prices", { dealer_id: ORD.dealer_id, exclude: ORD.id }); } catch (e) { PRC.by[k] = { dealer: {}, common: {} }; }
+  delete PRC.busy[k];
+  if (k === prcKey() && document.getElementById("olines")) drawLines();
+}
+function autoPrice(g) {
+  const P = PRC.by[prcKey()]; if (!P) return null;
+  let best = null;
+  g.skus.forEach(s => { const x = P.dealer[s.code.toUpperCase()]; if (x && (!best || (x.t || x.d) > (best.t || best.d))) best = x; });
+  if (best) return { p: best.p, src: "dealer", ref: best.ref, d: best.d };
+  const votes = {};
+  g.skus.forEach(s => { const x = P.common[s.code.toUpperCase()]; if (x) votes[x.p] = (votes[x.p] || 0) + x.n; });
+  const top = Object.entries(votes).sort((a, b) => b[1] - a[1])[0];
+  return top ? { p: +top[0], src: "common", n: top[1] } : null;
+}
+/* fills only products with no price yet, or ones filled earlier for another dealer; never overwrites a typed price */
+function applyAutoPrices() {
+  if (!ORD.groups.length) return;
+  if (!PRC.by[prcKey()]) { loadPrices(); return; }
+  ORD.groups.forEach(gk => {
+    const g = groupOf(gk), was = ORD.gpa[gk], cur = grpPrice(g);
+    if (cur === null) return;                                   // mixed prices across sizes: leave as typed
+    if (cur && !(was && was.dl !== (ORD.dealer_id || 0))) return; // has a price (typed, or already auto for this dealer)
+    const a = autoPrice(g);
+    if (!a) { if (was) { delete ORD.gpa[gk]; } return; }
+    ORD.gp[gk] = a.p; ORD.gpa[gk] = Object.assign(a, { dl: ORD.dealer_id || 0 });
+    g.skus.forEach(s => { const l = ORD.lines[s.code]; if (l && (!l.price || was)) l.price = a.p; });
+  });
+  saveLocal();
+}
+const pHint = gk => { const a = ORD.gpa[gk]; if (!a) return "";
+  return a.src === "dealer" ? `<div class="phint" title="This dealer's price on ${attr(a.ref)}">last price &#183; ${esc(a.ref)}${a.d ? ", " + dShort(a.d) : ""}</div>`
+    : `<div class="phint" title="No earlier order for this dealer: the price used most often for this product in the last 120 days (${a.n} order line${a.n === 1 ? "" : "s"})">usual recent price</div>`; };
 function grpTot(g) { let q = 0, v = 0; g.skus.forEach(s => { const l = ORD.lines[s.code]; if (l) { q += l.qty; v += l.qty * (l.price || 0); } }); return [q, v]; }
 /* live stock under each size box (ERP bins, same warehouse rules as 10XU Stockroom) */
 const STK = { by: {}, wh: [], at: "", busy: false, err: "", sel: ls("txy_stkwh") || "" };
@@ -452,12 +491,13 @@ function paintStock() {
 function drawLines() {
   const el = document.getElementById("olines"); if (!el) return;
   placeSearch();
+  applyAutoPrices();
   if (!ORD.groups.length) { el.innerHTML = `<div class="lempty"><b>No products yet.</b><br>Click <b>+ Add product</b> or search above &#8212; each product opens a size run so you can type quantities straight across &#8212; or fill the Excel template and upload it.</div>`; updTot(); paintStock(); return; }
   el.innerHTML = `<div class="scroll"><table class="ltbl"><thead><tr><th>Product</th><th>Sizes &amp; quantity</th><th class="num">Price / unit<br><span style="text-transform:none;letter-spacing:0;font-weight:500">incl. GST</span></th><th class="num">Units</th><th class="num">Value</th><th></th></tr></thead><tbody>
    ${ORD.groups.map(gk => { const g = groupOf(gk), p = grpPrice(g), [q, v] = grpTot(g);
      return `<tr data-g="${attr(gk)}"><td class="pcell"><b>${esc(g.name)}</b><div class="mut">${esc([g.col, g.style].filter(Boolean).join(" · "))}</div></td>
       <td><div class="szs">${g.skus.map(s => { const l = ORD.lines[s.code]; return `<label class="sz ${l ? "has" : ""}" title="${attr(s.code)}"><span>${esc(s.lab || s.size)}</span><input class="q" data-sku="${attr(s.code)}" inputmode="numeric" value="${l ? l.qty : ""}" autocomplete="off"></label>`; }).join("")}</div></td>
-      <td class="num"><div class="pin"><span>&#8377;</span><input class="pr" inputmode="decimal" value="${p === null ? "" : p}" placeholder="${p === null ? "mixed" : "0"}"></div></td>
+      <td class="num"><div class="pin"><span>&#8377;</span><input class="pr ${ORD.gpa[gk] ? "auto" : ""}" inputmode="decimal" value="${p === null ? "" : p}" placeholder="${p === null ? "mixed" : "0"}"></div>${pHint(gk)}</td>
       <td class="num tnum gq">${units(q)}</td><td class="num tnum gv">${money(v)}</td>
       <td><button class="rm" title="Remove product">&times;</button></td></tr>`; }).join("")}
    </tbody></table></div>`;
@@ -474,10 +514,10 @@ function drawLines() {
       inp.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); const all = [...document.querySelectorAll("#olines input.q")], i = all.indexOf(inp); if (all[i + 1]) all[i + 1].focus(); else document.getElementById("ps").focus(); } };
     });
     const pr = tr.querySelector("input.pr");
-    pr.oninput = () => { const v = num(pr.value); ORD.gp[gk] = isNaN(v) ? 0 : v; g.skus.forEach(s => { if (ORD.lines[s.code]) ORD.lines[s.code].price = ORD.gp[gk]; }); pr.classList.remove("miss"); pr.placeholder = "0"; updRow(tr, g); saveLocal(); };
+    pr.oninput = () => { const v = num(pr.value); ORD.gp[gk] = isNaN(v) ? 0 : v; g.skus.forEach(s => { if (ORD.lines[s.code]) ORD.lines[s.code].price = ORD.gp[gk]; }); pr.classList.remove("miss", "auto"); pr.placeholder = "0"; delete ORD.gpa[gk]; const h = pr.parentElement.parentElement.querySelector(".phint"); if (h) h.remove(); updRow(tr, g); saveLocal(); };
     tr.querySelector(".rm").onclick = () => {
       const [q] = grpTot(g); if (q && !confirm("Remove " + g.name + (g.col ? " (" + g.col + ")" : "") + " from the order?")) return;
-      g.skus.forEach(s => delete ORD.lines[s.code]); ORD.groups = ORD.groups.filter(x => x !== gk); delete ORD.gp[gk]; saveLocal(); drawLines();
+      g.skus.forEach(s => delete ORD.lines[s.code]); ORD.groups = ORD.groups.filter(x => x !== gk); delete ORD.gp[gk]; delete ORD.gpa[gk]; saveLocal(); drawLines();
     };
   });
   updTot(); paintStock(); loadStock();
@@ -596,7 +636,7 @@ async function saveOrder(action, confirmed) {
   closeModal();
   const btns = document.querySelectorAll(".savebar .btn"); btns.forEach(b => b.disabled = true); saving = true;
   try {
-    const r = await B.api("order_save", { id: ORD.id, dealer_id: ORD.dealer_id, dealer_ov: ORD.dealer_ov, ship_sel: ORD.ship_sel, po_ref: ORD.po_ref, remarks: ORD.remarks, lines, action });
+    const r = await B.api("order_save", { id: ORD.id, dealer_id: ORD.dealer_id, dealer_ov: ORD.dealer_ov, ship_sel: ORD.ship_sel, po_ref: ORD.po_ref, remarks: ORD.remarks, lines, action, repeat_of: ORD.id ? null : ORD.repeat_of });
     const wasEdit = !!ORD.id; clearLocal(); ORD = null; ORDERS = null;
     toast(action === "submit" ? `${r.ref} ${wasEdit ? "updated" : "submitted to billing"}` : `${r.ref} saved as draft`, "ok");
     show("b-orders");
@@ -626,6 +666,20 @@ function submitSummary(go) {
    </div>
    <div class="mf"><span></span><div class="hbtns"><button class="btn ghost" data-close>&#8592; Back to edit</button><button class="btn primary" id="sum-go">Confirm &amp; place order &#8594;</button></div></div>`, { wide: true });
   m.querySelector("#sum-go").onclick = e => { e.target.disabled = true; go(); };
+}
+async function repeatOrder(o) {
+  try { await B.loadItems(); } catch (e) { toast("Couldn't load the item master: " + e.message, "err"); return; }
+  const cur = ORD && !ORD.id ? ORD : loadLocal();
+  if (cur && (cur.groups.length || cur.bad.length || cur.dealer_id) && !confirm("You have an order in progress. Replace it with a copy of " + o.ref + "?")) return;
+  ORD = blankOrd(); ORD.repeat_of = o.ref;
+  if (myDealers().some(d => d.id === o.dealer_id)) { ORD.dealer_id = o.dealer_id; ORD.ship_sel = o.ship_sel || null; }
+  o.lines.forEach(l => {
+    const it = ITEM[String(l.sku).toUpperCase()];
+    if (!it) { ORD.bad.push({ sku: l.sku, qty: l.qty, price: l.price, why: "No longer in the item master" }); return; }
+    ORD.lines[it.code] = { qty: l.qty, price: l.price }; if (!ORD.groups.includes(it.gk)) ORD.groups.push(it.gk);
+  });
+  saveLocal(); closeModal(); show("b-new");
+  toast("Copied " + o.ref + " into a new order" + (ORD.bad.length ? " — " + ORD.bad.length + " SKU" + (ORD.bad.length === 1 ? " needs" : "s need") + " attention" : ""), "ok");
 }
 function editOrder(o) {
   ORD = blankOrd(); Object.assign(ORD, { id: o.id, ref: o.ref, status: o.status, sheet_at: o.sheet_at || null, billed: o.tot.bq + (o.tot.eq || 0), dealer_id: o.dealer_id, dealer_ov: o.dealer_ov || null, ship_sel: o.ship_sel || null, po_ref: o.po_ref || "", remarks: o.remarks || "" });
@@ -905,6 +959,7 @@ async function openOrder(id) {
   const editable = !ro && (isBE() ? (o.status === "draft" || o.status === "submitted") : (!o.sheet_at && o.status === "draft" && o.team_id === meId()));
   const acts = [`<button class="btn ghost" data-a="csv" title="This order's lines as a CSV file">&#8595; Download CSV</button>`];
   if (editable) acts.push(`<button class="btn ghost" data-a="edit">Edit order</button>`);
+  if (!ro && o.lines.length) acts.push(`<button class="btn ghost" data-a="repeat" title="Start a new order with the same dealer, products, sizes, quantities and prices">&#8635; Repeat order</button>`);
   const canCancel = !ro && o.stage !== "cancelled" && (isBE() ? true : o.status === "draft");
   if (canCancel) acts.push(`<button class="btn ghost danger" data-a="cancel">${o.links.length ? "Cancel full order" : "Cancel order"}</button>`);
   if (isBE()) {
@@ -956,6 +1011,7 @@ async function openOrder(id) {
       if (a === "csv") orderCSV(o, lines);
       else if (a === "awb") openAwb(o);
       else if (a === "edit") editOrder(o);
+      else if (a === "repeat") repeatOrder(o);
       else if (a === "sheet") openSheet([o.id]);
       else if (a === "link") openLink(o.id);
       else if (a === "close") openClose(o);
