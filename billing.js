@@ -811,10 +811,29 @@ function orderCols(desk, st, allSel) {
   return c;
 }
 /* ---------- invoice view: what ERP invoiced in the period (finance's view), whatever the order date ---------- */
+const INVC = { by: {}, busy: {}, err: {} };
+async function loadInvoices(id, f, t, force) {
+  const k = f + ":" + t; if (INVC.busy[k]) return;
+  INVC.busy[k] = true; delete INVC.err[k];
+  try { INVC.by[k] = await B.api("invoices", { from: f, to: t, force: !!force }); } catch (e) { INVC.err[k] = e.message; }
+  delete INVC.busy[k];
+  const st = OV[id], [f2, t2] = oRange(st); if (st.view === "inv" && f2 === f && t2 === t) drawOrders(id);
+}
+/* the period's B2B invoices from ERP; null while loading. A row billing a portal order carries that order (r.o);
+   an invoice with no portal order gets a stand-in so the table reads the same (r.o.id = null) */
 function invRows(id) {
-  const st = OV[id], [f, t] = oRange(st), rows = [];
-  ORDERS.forEach(o => { if (o.stage === "draft") return; (o.invs || []).forEach(v => { if (v.date >= f && v.date <= t) rows.push(Object.assign({ o }, v)); }); });
-  return rows;
+  const st = OV[id], [f, t] = oRange(st), k = f + ":" + t, P = INVC.by[k];
+  if (!P) { if (!INVC.err[k]) loadInvoices(id, f, t); return null; }
+  const byId = new Map(ORDERS.map(o => [o.id, o])), ghost = {};
+  return P.rows.map(r => {
+    let o = r.oid && byId.get(r.oid);
+    if (!o) {
+      const key = r.dealer_id || r.dealer;
+      o = ghost[key] = ghost[key] || { id: null, ref: "", dealer: (r.dealer_id && (dealerById(r.dealer_id) || {}).name) || r.dealer,
+        dealer_id: r.dealer_id || -(Object.keys(ghost).length + 1), team_id: r.team_id || null, team: teamName(r.team_id) || "", tot: {} };
+    }
+    return Object.assign({}, r, { o });
+  });
 }
 const IKIND = { inv: "Invoice", cn: "Credit note", cx: "Cancelled invoice", rev: "Reversal" };
 const ikOn = (st, r) => r.kind === "cn" ? st.icn : r.kind === "cx" || r.kind === "rev" ? st.irev : true;
@@ -826,6 +845,7 @@ function invTag(r) {
 }
 /* every row here is invoiced, so the order's progress is said in billing terms (never "To bill") */
 function invProg(o) {
+  if (!o.id) return [5, "Not in portal", "mut", "no portal order linked to this invoice"];
   const t = o.tot;
   if (o.stage === "cancelled") return [4, "Cancelled", "neg", "after part billing"];
   if (o.stage === "closed") return [3, t.pq ? "Closed" : "Fully billed", "ptxt", o.close_reason ? "short-closed: " + esc(o.close_reason) : ""];
@@ -839,7 +859,7 @@ function invCols() {
     { k: "inv", h: "Invoice", w: 168, tc: "tnum", sv: r => r.inv, td: r => `<b>${esc(r.inv)}</b>`, ft: L => { const ni = new Set(L.filter(r => r.kind === "inv" || r.kind === "cx").map(r => r.inv)).size, nc = new Set(L.filter(r => r.kind === "cn").map(r => r.inv)).size; return `Net total <span class="mut" style="font-weight:500">&#183; ${ni} invoice${ni === 1 ? "" : "s"}${nc ? ` &#183; ${nc} credit note${nc === 1 ? "" : "s"}` : ""}</span>`; } },
     { k: "idate", h: "Date", label: "Invoice / credit-note date", w: 84, tc: "tnum", sv: r => r.date + r.inv, td: r => shortDate(r.date) },
     { k: "kind", h: "Type", w: 150, tc: "wrapc", sv: r => ["inv", "cx", "rev", "cn"].indexOf(r.kind || "inv"), td: invTag },
-    { k: "ref", h: "Order", w: 124, sv: r => r.o.id, td: r => `${esc(r.o.ref)}<div class="mut">ordered ${dShort(r.o.submitted_at || r.o.created_at)}</div>` },
+    { k: "ref", h: "Order", w: 124, sv: r => r.o.id || 1e9, td: r => r.o.id ? `${esc(r.o.ref)}<div class="mut">ordered ${dShort(r.o.submitted_at || r.o.created_at)}</div>` : '<span class="mut">Not in portal</span>' },
     { k: "dealer", h: "Dealer", w: 190, tc: "wrapc", sv: r => r.o.dealer.toLowerCase(), td: r => esc(r.o.dealer) },
     { k: "city", h: "City", label: "Dealer city", hide: true, w: 120, sv: r => dCity(r.o).toLowerCase(), td: r => esc(dCity(r.o)) },
     { k: "team", h: "Team member", w: 140, sv: r => r.o.team || "~", td: r => r.o.team ? `<span class="pill tagged"><span class="sw" style="background:${attr(teamCol(r.o.team_id))}"></span>${esc(r.o.team)}</span>` : '<span class="pill untagged">Untagged</span>' },
@@ -853,6 +873,15 @@ function invCols() {
 function drawInvoices(id) {
   const host = document.getElementById(id), st = OV[id];
   let rows = invRows(id);
+  const [pf, pt] = oRange(st), pk = pf + ":" + pt;
+  if (!rows) {
+    const err = INVC.err[pk];
+    host.innerHTML = `<div class="ohead"><div><h2>${isBE() ? "All orders" : isMgr() ? "Team orders" : "My orders"} &#183; <span style="font-weight:600">by invoice</span></h2></div></div>${periodBar(st, true)}
+     <div class="card" style="padding:28px;text-align:center">${err ? `<span class="neg">Couldn't load invoices from ERP: ${esc(err)}</span> <button class="lnk" data-retry>Try again</button>` : '<span class="mut">Loading the B2B invoices for this period from ERP&#8230;</span>'}</div>`;
+    wirePeriod(host, st, () => drawOrders(id));
+    const rb = host.querySelector("[data-retry]"); if (rb) rb.onclick = () => { delete INVC.err[pk]; drawOrders(id); };
+    return;
+  }
   const all0 = rows;
   rows = rows.filter(r => ikOn(st, r));
   if (st.team) rows = rows.filter(r => String(r.o.team_id || "none") === st.team);
@@ -870,8 +899,9 @@ function drawInvoices(id) {
   const K = k => fx.filter(r => k.includes(r.kind || "inv")), SV = (L, f) => L.reduce((t, r) => t + (r[f] || 0), 0);
   const G = K(st.irev ? ["inv", "cx"] : ["inv"]), CN = K(["cn"]), RV = K(["rev"]), Q = SV(G, "q"), nInv = new Set(G.map(r => r.inv)).size;
   const Gv = SV(G, "v"), CNv = SV(CN, "v"), RVv = SV(RV, "v"), nCx = st.irev ? new Set(K(["cx"]).map(r => r.inv)).size : 0;
-  const nOrd = new Set(rows.map(r => r.o.id)).size, nDl = new Set(rows.map(r => r.o.dealer_id)).size, [f] = oRange(st);
-  const older = rows.filter(r => oday(r.o) < f), olderV = older.reduce((t, r) => t + r.v, 0);
+  const nOrd = new Set(rows.filter(r => r.o.id).map(r => r.o.id)).size, nDl = new Set(rows.map(r => r.o.dealer_id)).size, [f] = oRange(st);
+  const nFree = new Set(rows.filter(r => !r.o.id && (r.kind === "inv" || r.kind === "cx")).map(r => r.inv)).size;
+  const older = rows.filter(r => r.o.id && oday(r.o) < f), olderV = older.reduce((t, r) => t + r.v, 0);
   const off = (on, L, v) => on ? lakh(v) : `<span class="xcl">${lakh(v)}</span>`;
   const n = (x, w) => x + " " + w + (x === 1 ? "" : "s");
   const tiles = [
@@ -879,10 +909,10 @@ function drawInvoices(id) {
     { l: "Gross invoices", big: lakh(Gv), sub: `${n(nInv, "invoice")} &#183; ${units(Q)} units${nCx ? ` &#183; incl. ${nCx} cancelled later` : ""}` },
     { l: `<i class="kd cn"></i>Credit notes${st.icn ? "" : " &#183; excluded"}`, big: off(st.icn, CN, CNv), sub: CN.length ? `${n(new Set(CN.map(r => r.inv)).size, "credit note")} &#183; ${units(-SV(CN, "q"))} units returned` : "none in this period", c: "kcn" },
     { l: `<i class="kd rev"></i>Reversals${st.irev ? "" : " &#183; excluded"}`, big: off(st.irev, RV, RVv), sub: RV.length ? `${n(new Set(RV.map(r => r.inv)).size, "invoice")} cancelled in this period` : "no invoices cancelled in this period", c: "krev" },
-    { l: "Orders invoiced", big: nOrd, sub: `${n(nDl, "dealer")}${olderV ? ` &#183; ${lakh(olderV)} from orders placed before ${shortDate(f)}` : ""}` }];
+    { l: "Dealers invoiced", big: nDl, sub: `${n(nOrd, "portal order")}${olderV ? ` (${lakh(olderV)} placed before ${shortDate(f)})` : ""}${nFree ? ` &#183; ${n(nFree, "invoice")} not linked to a portal order` : ""}` }];
   const title = isBE() ? "All orders" : isMgr() ? "Team orders" : "My orders";
   host.innerHTML = `
-   <div class="ohead"><div><h2>${title} &#183; <span style="font-weight:600">by invoice</span></h2><div class="mut">What ERP invoiced in the period against these orders, whatever date the order was placed &#8212; the way finance counts it.</div></div>
+   <div class="ohead"><div><h2>${title} &#183; <span style="font-weight:600">by invoice</span></h2><div class="mut">Every B2B invoice ERP raised in the period for offline dealers, whatever date the order was placed &#8212; the way finance counts it. Invoices are matched to portal orders where they are linked.${INVC.by[pk] ? ` &#183; from ERP ${new Date(INVC.by[pk].at).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" })} <button class="lnk" data-reinv>&#8635; Reload</button>` : ""}</div></div>
     <div class="hbtns">${!isMgr() ? '<button class="btn primary sm" data-new>+ New order</button>' : ""}</div></div>
    ${periodBar(st, true)}
    <div class="kpis k5">${tiles.map(k => `<div class="kpi ${k.c || ""}"><div class="lab">${k.l}</div><div class="big tnum">${k.big}</div><div class="sub tnum">${k.sub}</div></div>`).join("")}</div>
@@ -892,10 +922,10 @@ function drawInvoices(id) {
      <input type="search" class="tsearch" data-q placeholder="Search invoice, credit note, order, dealer, DN…" value="${attr(st.q)}">
      <span class="itg"><span class="lbl">Include</span><button class="tchip cn ${st.icn ? "on" : ""}" data-ik="icn" title="Credit notes (returns) against these invoices, on the credit-note date">${st.icn ? "&#10003; " : ""}Credit notes</button><button class="tchip rev ${st.irev ? "on" : ""}" data-ik="irev" title="Invoices cancelled in ERP: counted on the invoice date and reversed on the day they were cancelled">${st.irev ? "&#10003; " : ""}Reversals</button></span>
      <div class="spacer"></div>${gPicker("invs", cols)}<button class="xbtn" data-x="csv">Export CSV</button><button class="xbtn" data-x="xls">Export XLS</button><button class="xbtn" data-x="lines" title="One row per SKU on each invoice">Export SKU lines</button></div>
-   <div class="scroll">${gTable("invs", cols, shown, { cls: "otbl", tr: r => `class="orow k-${r.kind || "inv"}" data-o="${r.o.id}"`, foot: sorted,
-      empty: "No ERP invoices in this period against these orders &#8212; try YTD or a custom range.",
+   <div class="scroll">${gTable("invs", cols, shown, { cls: "otbl", tr: r => `class="orow k-${r.kind || "inv"}" data-o="${r.o.id || 0}"`, foot: sorted,
+      empty: "No B2B invoices in ERP for offline dealers in this period &#8212; try YTD or a custom range.",
       more: c => sorted.length > shown.length ? `<tr><td colspan="${c}" style="text-align:center;padding:12px"><button class="btn ghost sm" data-more>Show ${Math.min(300, sorted.length - shown.length)} more of ${sorted.length - shown.length}</button></td></tr>` : "" })}</div>
-   <div class="tblnote">Invoice value = the ERP Sales Invoice amount incl. GST (matches the invoice total); net value = the same lines before GST &#8212; <span class="ikb cn">Credit notes</span> are ERP returns against these invoices, counted negative on the credit-note date. <span class="ikb rev">Reversals</span>: an invoice cancelled in ERP stays on its own date (marked &#8220;cancelled later&#8221;) and is taken off again on the day it was cancelled, so a period that holds both nets to zero. Switch either off under Include to see gross invoicing. An invoice covering more than one order shows once per order. Orders are counted through their linked front-end order IDs, Delivery Notes or invoice numbers; invoices refresh with ERP.</div></div>`;
+   <div class="tblnote">Invoice value = the ERP Sales Invoice amount incl. GST (matches the invoice total); net value = the same lines before GST &#8212; <span class="ikb cn">Credit notes</span> are ERP returns against these invoices, counted negative on the credit-note date. <span class="ikb rev">Reversals</span>: an invoice cancelled in ERP stays on its own date (marked &#8220;cancelled later&#8221;) and is taken off again on the day it was cancelled, so a period that holds both nets to zero. Switch either off under Include to see gross invoicing. Which invoices count: those for customers with B2B-flagged Sales Orders in ERP (or tagged &#8220;B2B Orders&#8221;), leaving out marketplaces and dealers tagged Exclude &#8212; the same dealers as the sales dashboard. An invoice covering more than one portal order shows once per order; one with no portal order linked shows as &#8220;Not in portal&#8221;.</div></div>`;
   const redraw = () => drawOrders(id);
   wirePeriod(host, st, redraw);
   wireDealerPick(host, st, dp.list, redraw);
@@ -905,17 +935,18 @@ function drawInvoices(id) {
   const nb = host.querySelector("[data-new]"); if (nb) nb.onclick = () => { if (ORD && ORD.id) ORD = null; show("b-new"); };
   host.querySelectorAll("[data-x]").forEach(b => b.onclick = () => exportInvoices(sorted, b.dataset.x));
   host.querySelectorAll("[data-ik]").forEach(b => b.onclick = () => { const k = b.dataset.ik; st[k] = !st[k]; ls(k === "icn" ? "txy_icn" : "txy_irev", st[k] ? "1" : "0"); st.lim = 0; redraw(); });
-  host.querySelectorAll("tr.orow").forEach(tr => tr.onclick = e => { if (e.target.closest("input,button")) return; openOrder(+tr.dataset.o); });
+  host.querySelectorAll("tr.orow").forEach(tr => tr.onclick = e => { if (e.target.closest("input,button") || !+tr.dataset.o) return; openOrder(+tr.dataset.o); });
   const more = host.querySelector("[data-more]"); if (more) more.onclick = () => { st.lim = (st.lim || 300) + 300; redraw(); };
+  const ri = host.querySelector("[data-reinv]"); if (ri) ri.onclick = () => { delete INVC.by[pk]; loadInvoices(id, pf, pt, true); redraw(); };
 }
 function exportInvoices(rows, kind) {
   if (kind === "lines") {
     const head = ["Invoice / credit note", "Type", "Date", "Order", "Order date", "Dealer", "Team member", "SKU", "Product", "Colour", "Size", "Units", "Invoice value (incl. GST)", "Net value (ex-GST)"], out = [];
-    rows.forEach(r => r.lines.forEach(([sku, q, v, nv]) => { const it = item(sku); out.push([r.inv, IKIND[r.kind || "inv"], r.date, r.o.ref, oday(r.o), r.o.dealer, r.o.team || "", sku, it.name, it.col, it.size, q, v, nv || 0]); }));
+    rows.forEach(r => r.lines.forEach(([sku, q, v, nv]) => { const it = item(sku); out.push([r.inv, IKIND[r.kind || "inv"], r.date, r.o.id ? r.o.ref : "Not in portal", r.o.id ? oday(r.o) : "", r.o.dealer, r.o.team || "", sku, it.name, it.col, it.size, q, v, nv || 0]); }));
     downloadXLS("Invoices SKU lines", head, out); return;
   }
   const head = ["Invoice / credit note", "Type", "Against / cancelled on", "Date", "Order", "Order date", "Dealer", "Team member", "Units", "Invoice value (incl. GST)", "Net value (ex-GST)", "Delivery notes", "Customer in ERP", "Order billing"];
-  const out = rows.map(r => [r.inv, IKIND[r.kind || "inv"], r.kind === "cn" ? r.ref || "" : r.kind === "cx" || r.kind === "rev" ? r.cx_date : "", r.date, r.o.ref, oday(r.o), r.o.dealer, r.o.team || "", r.q, Math.round(r.v), Math.round(r.n || 0), r.dns.join(" "), r.customer || "", invProg(r.o)[1]]);
+  const out = rows.map(r => [r.inv, IKIND[r.kind || "inv"], r.kind === "cn" ? r.ref || "" : r.kind === "cx" || r.kind === "rev" ? r.cx_date : "", r.date, r.o.id ? r.o.ref : "Not in portal", r.o.id ? oday(r.o) : "", r.o.dealer, r.o.team || "", r.q, Math.round(r.v), Math.round(r.n || 0), r.dns.join(" "), r.customer || "", invProg(r.o)[1]]);
   if (kind === "xls") downloadXLS("Invoices", head, out); else downloadCSV("Invoices", head, out);
 }
 let qT = 0;
